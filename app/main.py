@@ -53,16 +53,77 @@ import traceback
 
 # Global storage for active generations
 active_generations = {}
+active_generations_lock = threading.Lock()
+ACTIVE_GENERATION_TTL_SECONDS = int(os.getenv('ACTIVE_GENERATION_TTL_SECONDS', '3600'))
 
 # Image monitoring variables
 image_monitor_running = False
 image_monitor_thread = None
 
+# Public static allowlist (BUG-002): never serve arbitrary repo files
+PUBLIC_ROOT_FILES = frozenset({
+    'index.html',
+    'review.html',
+    'admin.html',
+    'config.js',
+})
+
 # Removed fallback diagram generation - let it be None when diagram generation fails
 
+def _require_jwt_secret() -> str:
+    """Fail closed if JWT secret is missing, empty, or still the placeholder."""
+    secret = os.getenv('JWT_SECRET') or os.getenv('SECRET_KEY')
+    placeholder = 'your_secret_key_here_change_this_in_production'
+    if not secret or not str(secret).strip() or str(secret).strip() == placeholder:
+        raise RuntimeError(
+            "JWT_SECRET (or SECRET_KEY) must be set to a strong non-empty value "
+            "and must not use the placeholder default."
+        )
+    return str(secret).strip()
+
+
+def _cleanup_stale_generations() -> None:
+    """Evict finished/old generation sessions and drop retained JWT tokens."""
+    now = datetime.now()
+    with active_generations_lock:
+        stale_ids = []
+        for gen_id, session in active_generations.items():
+            start_time = session.get('start_time')
+            age_ok = True
+            if isinstance(start_time, datetime):
+                age_ok = (now - start_time).total_seconds() <= ACTIVE_GENERATION_TTL_SECONDS
+            status = session.get('status')
+            if status in ('completed', 'stopped', 'error') or not age_ok:
+                stale_ids.append(gen_id)
+            elif session.get('auth_token') and status != 'active':
+                session['auth_token'] = None
+        for gen_id in stale_ids:
+            session = active_generations.pop(gen_id, None)
+            if session:
+                session['auth_token'] = None
+
+
 app = Flask(__name__)
-CORS(app)
+# BUG-008: allowlist browser origins (server-to-server .NET calls do not need CORS)
+_cors_origins = [
+    origin.strip()
+    for origin in os.getenv('ALLOWED_ORIGINS', '').split(',')
+    if origin.strip()
+]
+if _cors_origins:
+    CORS(app, origins=_cors_origins, supports_credentials=True)
+else:
+    # Fail closed for browsers when unset (no wildcard *)
+    CORS(app, origins=[], supports_credentials=False)
 app.config['UPLOAD_FOLDER'] = os.path.join(os.path.dirname(__file__), 'static', 'images')
+# Validate JWT secret at startup (BUG-003)
+JWT_SECRET_VALUE = _require_jwt_secret()
+# BUG-006: admin user_type_id allowlist (comma-separated); also accepts role/is_admin claims
+ADMIN_USER_TYPE_IDS = frozenset(
+    int(x.strip())
+    for x in os.getenv('ADMIN_USER_TYPE_IDS', '1').split(',')
+    if x.strip().isdigit()
+)
 
 # Initialize Swagger for API documentation
 # Note: Swagger will register its routes automatically
@@ -175,45 +236,6 @@ def extract_user_id_from_token(token: str) -> str:
     return None
 
 
-def extract_user_type_id_from_token(token: str) -> Optional[int]:
-    """
-    Extract user type ID from JWT token.
-    Returns user type ID as int if available, otherwise None.
-    """
-    payload = decode_jwt_token(token)
-    if not payload:
-        return None
-
-    user_type_keys = ['user_type_id', 'userTypeId', 'UserTypeID', 'UserTypeId', 'usertypeid']
-    for key in user_type_keys:
-        if key in payload and payload[key] is not None:
-            try:
-                return int(payload[key])
-            except (TypeError, ValueError):
-                return None
-    return None
-
-
-def extract_stream_id_from_token(token: str) -> Optional[int]:
-    """
-    Extract stream ID from JWT token.
-    Returns stream ID as int if available, otherwise None.
-    """
-    payload = decode_jwt_token(token)
-    if not payload:
-        return None
-    
-    stream_keys = ['stream_id', 'streamId', 'StreamID', 'StreamId']
-    for key in stream_keys:
-        if key in payload:
-            try:
-                stream_id = int(payload[key])
-                return stream_id if stream_id > 0 else None
-            except (TypeError, ValueError):
-                return None
-    return None
-
-
 def verify_jwt_signature(token: str) -> Optional[dict]:
     """
     Cryptographically verify the JWT token signature and expiration using PyJWT.
@@ -222,12 +244,8 @@ def verify_jwt_signature(token: str) -> Optional[dict]:
     try:
         if token.startswith('Bearer '):
             token = token[7:]
-            
-        # Get the secret key (fallback to SECRET_KEY if JWT_SECRET is not explicitly set)
-        secret = os.getenv('JWT_SECRET') or os.getenv('SECRET_KEY', 'your_secret_key_here_change_this_in_production')
-        
-        # Decode and verify the token signature and expiration
-        payload = jwt.decode(token, secret, algorithms=["HS256"])
+
+        payload = jwt.decode(token, JWT_SECRET_VALUE, algorithms=["HS256"])
         return payload
     except jwt.ExpiredSignatureError:
         print("[SECURITY WARNING] JWT Token has expired.")
@@ -238,6 +256,74 @@ def verify_jwt_signature(token: str) -> Optional[dict]:
     except Exception as e:
         print(f"Error during cryptographic verification: {e}")
         return None
+
+
+def _user_type_id_from_payload(payload: Optional[dict]) -> Optional[int]:
+    if not payload:
+        return None
+    for key in ('user_type_id', 'userTypeId', 'UserTypeID', 'UserTypeId', 'usertypeid'):
+        if key in payload and payload[key] is not None:
+            try:
+                return int(payload[key])
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def _stream_id_from_payload(payload: Optional[dict]) -> Optional[int]:
+    if not payload:
+        return None
+    for key in ('stream_id', 'streamId', 'StreamID', 'StreamId'):
+        if key in payload and payload[key] is not None:
+            try:
+                stream_id = int(payload[key])
+                return stream_id if stream_id > 0 else None
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def extract_user_type_id_from_token(token: str) -> Optional[int]:
+    """Extract user type ID from a cryptographically verified JWT (BUG-008)."""
+    return _user_type_id_from_payload(verify_jwt_signature(token) if token else None)
+
+
+def extract_stream_id_from_token(token: str) -> Optional[int]:
+    """Extract stream ID from a cryptographically verified JWT (BUG-008)."""
+    return _stream_id_from_payload(verify_jwt_signature(token) if token else None)
+
+
+def _is_admin_payload(payload: Optional[dict]) -> bool:
+    """True when verified JWT indicates an admin (BUG-006)."""
+    if not payload:
+        return False
+    user_type_id = _user_type_id_from_payload(payload)
+    if user_type_id is not None and user_type_id in ADMIN_USER_TYPE_IDS:
+        return True
+    for key in ('is_admin', 'IsAdmin', 'isAdmin'):
+        if payload.get(key) in (True, 1, '1', 'true', 'True'):
+            return True
+    role = payload.get('role') or payload.get('Role')
+    if isinstance(role, str) and role.strip().lower() == 'admin':
+        return True
+    roles = payload.get('roles') or payload.get('Roles') or []
+    if isinstance(roles, str):
+        roles = [roles]
+    if isinstance(roles, (list, tuple)):
+        return any(str(r).strip().lower() == 'admin' for r in roles)
+    return False
+
+
+def require_json_object():
+    """Return (data, None) or (None, (response, status)) for invalid JSON bodies (BUG-012)."""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return None, (jsonify({
+            'success': False,
+            'error': 'Request body must be a JSON object'
+        }), 400)
+    return data, None
+
 
 def token_required(f):
     """Decorator to enforce cryptographically verified JWT token authentication."""
@@ -258,8 +344,26 @@ def token_required(f):
                 'error': 'Unauthorized: Invalid, expired, or tampered token.'
             }), 401
             
-        # Inject user_id into request context
+        # Inject verified claims into request context (BUG-008)
         request.user_id = payload.get('sub')
+        request.jwt_payload = payload
+        request.user_type_id = _user_type_id_from_payload(payload)
+        request.stream_id = _stream_id_from_payload(payload)
+        return f(*args, **kwargs)
+    return decorated
+
+
+def admin_required(f):
+    """Require verified JWT + admin role/user_type (BUG-006)."""
+    @wraps(f)
+    @token_required
+    def decorated(*args, **kwargs):
+        payload = getattr(request, 'jwt_payload', None)
+        if not _is_admin_payload(payload):
+            return jsonify({
+                'success': False,
+                'error': 'Forbidden: admin privileges required.'
+            }), 403
         return f(*args, **kwargs)
     return decorated
 
@@ -308,12 +412,15 @@ def start_image_monitoring():
         
         while image_monitor_running:
             try:
-                # Find PNG files in project root directory (excluding app/static/images)
+                # Only the folders where diagram code writes PNGs. A full-tree
+                # scan also walks the virtualenv and has crashed python311.dll.
+                watch_dirs = (project_root, project_root / "app")
                 png_files = []
-                for file_path in project_root.rglob("*.png"):
-                    if file_path.is_file() and not str(file_path).startswith(str(images_dir)):
-                        # Skip if file is already in the images directory
-                        if file_path.parent == images_dir:
+                for watch_dir in watch_dirs:
+                    if not watch_dir.is_dir():
+                        continue
+                    for file_path in watch_dir.glob("*.png"):
+                        if not file_path.is_file() or file_path.parent == images_dir:
                             continue
                         png_files.append(file_path)
                 
@@ -383,11 +490,10 @@ def index():
     return send_from_directory('..', 'index.html')
 
 # Serve static files (config.js, etc.)
-# IMPORTANT: This catch-all route must exclude Swagger paths
+# IMPORTANT: This catch-all route must exclude Swagger paths and never expose the repo root
 @app.route('/<path:filename>')
 def serve_static(filename):
     # Exclude Swagger and API routes from static file serving
-    # These should be handled by their respective route handlers
     excluded = ['api-docs', 'apispec.json', 'flasgger_static', 'api']
     if any(filename == ex or filename.startswith(ex + '/') for ex in excluded):
         abort(404)
@@ -395,14 +501,21 @@ def serve_static(filename):
     # Block hidden files and directories (dotfiles like .env)
     if filename.startswith('.') or '/.' in filename or '\\.' in filename:
         abort(404)
+
+    normalized = filename.replace('\\', '/').lstrip('/')
         
-    # Check if it's an image file in static/images
-    if filename.startswith('static/images/'):
-        # Serve from app directory (images are in app/static/images/)
-        return send_from_directory('.', filename)
-    else:
-        # Serve other static files from root directory
-        return send_from_directory('..', filename)
+    # Generated diagram images only
+    if normalized.startswith('static/images/'):
+        image_name = os.path.basename(normalized)
+        if not image_name.lower().endswith('.png'):
+            abort(404)
+        return send_from_directory(app.config['UPLOAD_FOLDER'], image_name)
+
+    # Explicit public frontend allowlist only (BUG-002)
+    if normalized in PUBLIC_ROOT_FILES:
+        return send_from_directory('..', normalized)
+
+    abort(404)
 
 @app.route('/api/generate', methods=['POST'])
 @token_required
@@ -1360,7 +1473,9 @@ def explain_question_api():
         description: Server error
     """
     try:
-        data = request.get_json()
+        data, err = require_json_object()
+        if err:
+            return err
         
         # Extract question data
         question_data = {
@@ -1377,7 +1492,9 @@ def explain_question_api():
         
         # Validate required fields
         if not question_data['question_text']:
-            return jsonify({'error': 'Question text is required'}), 400
+            return jsonify({'success': False, 'error': 'Question text is required'}), 400
+        if question_data['options'] is not None and not isinstance(question_data['options'], list):
+            return jsonify({'success': False, 'error': 'options must be an array'}), 400
         
         # Generate AI explanation
         explanation = ai_explanation_service.generate_question_explanation(question_data)
@@ -1395,7 +1512,7 @@ def explain_question_api():
 # --- Admin API Endpoints ---
 # Course
 @app.route('/api/admin/courses', methods=['GET', 'POST'])
-@token_required
+@admin_required
 def admin_courses():
     """
     Admin: Manage courses
@@ -1419,19 +1536,25 @@ def admin_courses():
     responses:
       200:
         description: Success
+      403:
+        description: Admin required
       405:
         description: Method not allowed
     """
     if request.method == 'GET':
         return jsonify(get_all_courses())
     elif request.method == 'POST':
-        data = request.get_json()
+        data, err = require_json_object()
+        if err:
+            return err
+        if not data.get('CourseName'):
+            return jsonify({'success': False, 'error': 'CourseName is required'}), 400
         success = add_course(data['CourseName'])
         return jsonify({'success': success, 'message': 'Course added successfully' if success else 'Failed to add course'})
     return abort(405)
 
 @app.route('/api/admin/courses/<int:course_id>', methods=['PUT', 'DELETE'])
-@token_required
+@admin_required
 def admin_course_modify(course_id):
     """
     Admin: Update or delete course
@@ -1459,11 +1582,17 @@ def admin_course_modify(course_id):
     responses:
       200:
         description: Success
+      403:
+        description: Admin required
       405:
         description: Method not allowed
     """
-    data = request.get_json()
     if request.method == 'PUT':
+        data, err = require_json_object()
+        if err:
+            return err
+        if not data.get('CourseName'):
+            return jsonify({'success': False, 'error': 'CourseName is required'}), 400
         success = update_course(course_id, data['CourseName'])
         return jsonify({'success': success, 'message': 'Course updated successfully' if success else 'Failed to update course'})
     elif request.method == 'DELETE':
@@ -1473,21 +1602,29 @@ def admin_course_modify(course_id):
 
 # Stream
 @app.route('/api/admin/streams', methods=['GET', 'POST'])
-@token_required
+@admin_required
 def admin_streams():
     if request.method == 'GET':
         return jsonify(get_all_streams())
     elif request.method == 'POST':
-        data = request.get_json()
+        data, err = require_json_object()
+        if err:
+            return err
+        if data.get('CourseID') is None or not data.get('StreamName'):
+            return jsonify({'success': False, 'error': 'CourseID and StreamName are required'}), 400
         success = add_stream(data['CourseID'], data['StreamName'])
         return jsonify({'success': success, 'message': 'Stream added successfully' if success else 'Failed to add stream'})
     return abort(405)
 
 @app.route('/api/admin/streams/<int:stream_id>', methods=['PUT', 'DELETE'])
-@token_required
+@admin_required
 def admin_stream_modify(stream_id):
-    data = request.get_json()
     if request.method == 'PUT':
+        data, err = require_json_object()
+        if err:
+            return err
+        if not data.get('StreamName'):
+            return jsonify({'success': False, 'error': 'StreamName is required'}), 400
         success = update_stream(stream_id, data['StreamName'])
         return jsonify({'success': success, 'message': 'Stream updated successfully' if success else 'Failed to update stream'})
     elif request.method == 'DELETE':
@@ -1497,21 +1634,29 @@ def admin_stream_modify(stream_id):
 
 # Subject
 @app.route('/api/admin/subjects', methods=['GET', 'POST'])
-@token_required
+@admin_required
 def admin_subjects():
     if request.method == 'GET':
         return jsonify(get_all_subjects())
     elif request.method == 'POST':
-        data = request.get_json()
+        data, err = require_json_object()
+        if err:
+            return err
+        if data.get('StreamID') is None or not data.get('SubjectName'):
+            return jsonify({'success': False, 'error': 'StreamID and SubjectName are required'}), 400
         success = add_subject(data['StreamID'], data['SubjectName'])
         return jsonify({'success': success, 'message': 'Subject added successfully' if success else 'Failed to add subject'})
     return abort(405)
 
 @app.route('/api/admin/subjects/<int:subject_id>', methods=['PUT', 'DELETE'])
-@token_required
+@admin_required
 def admin_subject_modify(subject_id):
-    data = request.get_json()
     if request.method == 'PUT':
+        data, err = require_json_object()
+        if err:
+            return err
+        if not data.get('SubjectName'):
+            return jsonify({'success': False, 'error': 'SubjectName is required'}), 400
         success = update_subject(subject_id, data['SubjectName'])
         return jsonify({'success': success, 'message': 'Subject updated successfully' if success else 'Failed to update subject'})
     elif request.method == 'DELETE':
@@ -1521,22 +1666,30 @@ def admin_subject_modify(subject_id):
 
 # Topic
 @app.route('/api/admin/topics', methods=['GET', 'POST'])
-@token_required
+@admin_required
 def admin_topics():
     if request.method == 'GET':
         return jsonify(get_all_topics())
     elif request.method == 'POST':
-        data = request.get_json()
+        data, err = require_json_object()
+        if err:
+            return err
+        if data.get('SubjectID') is None or not data.get('TopicName'):
+            return jsonify({'success': False, 'error': 'SubjectID and TopicName are required'}), 400
         bloom_level_id = data.get('BloomLevelID', 1)
         success = add_topic(data['SubjectID'], data['TopicName'], bloom_level_id)
         return jsonify({'success': success, 'message': 'Topic added successfully' if success else 'Failed to add topic'})
     return abort(405)
 
 @app.route('/api/admin/topics/<int:topic_id>', methods=['PUT', 'DELETE'])
-@token_required
+@admin_required
 def admin_topic_modify(topic_id):
-    data = request.get_json()
     if request.method == 'PUT':
+        data, err = require_json_object()
+        if err:
+            return err
+        if not data.get('TopicName'):
+            return jsonify({'success': False, 'error': 'TopicName is required'}), 400
         bloom_level_id = data.get('BloomLevelID', 1)
         success = update_topic(topic_id, data['TopicName'], bloom_level_id)
         return jsonify({'success': success, 'message': 'Topic updated successfully' if success else 'Failed to update topic'})
@@ -1592,34 +1745,37 @@ def analyze_topic():
         description: Analysis failed
     """
     try:
-        data = request.json
+        data, err = require_json_object()
+        if err:
+            return err
         
-        # Extract token if provided (optional - for tracking/logging)
         auth_header = request.headers.get('Authorization', '')
-        token = None
-        user_id = None
-        if auth_header:
-            if auth_header.startswith('Bearer '):
-                token = auth_header[7:]
-            else:
-                token = auth_header
-            user_id = extract_user_id_from_token(token)
-            if user_id:
-                print(f"Topic analysis requested by user: {user_id}")
-        
-        # Also check if token is in body (frontend may send it there)
-        if not token and data.get('token'):
-            token = data.get('token')
-            user_id = extract_user_id_from_token(token)
-            if user_id:
-                print(f"Topic analysis requested by user: {user_id}")
+        token = auth_header[7:] if auth_header.startswith('Bearer ') else (auth_header or None)
+        user_id = str(getattr(request, 'user_id', '') or '') or None
+        if user_id:
+            print(f"Topic analysis requested by user: {user_id}")
         
         course_id = data.get('course_id')
-        stream_id = coerce_stream_id(data.get('stream_id')) 
+        stream_id = coerce_stream_id(data.get('stream_id')) or getattr(request, 'stream_id', None)
         subject_id = data.get('subject_id')
         topic_id = data.get('topic_id')
         question_type = data.get('question_type')
         is_aptitude, group_id = get_request_flag_and_group(data)
+        if subject_id is None or topic_id is None:
+            return jsonify({
+                'success': False,
+                'error': 'subject_id and topic_id are required'
+            }), 400
+        try:
+            subject_id = int(subject_id)
+            topic_id = int(topic_id)
+            if course_id is not None:
+                course_id = int(course_id)
+        except (TypeError, ValueError):
+            return jsonify({
+                'success': False,
+                'error': 'course_id, subject_id, and topic_id must be integers when provided'
+            }), 400
         
         # Fetch real names from .NET backend
         from services.net_backend_service import net_backend_service
@@ -1793,28 +1949,47 @@ def generate_random_questions():
         description: Generation failed to start
     """
     try:
-        data = request.json
+        data, err = require_json_object()
+        if err:
+            return err
         question_plan = data.get('question_plan')
+        if not isinstance(question_plan, dict):
+            return jsonify({
+                'success': False,
+                'error': 'question_plan object is required'
+            }), 400
+
+        plan_keys = (
+            'total_questions',
+            'diagram_questions',
+            'option_diagram_questions',
+            'text_only_questions',
+            'code_questions',
+        )
+        try:
+            for key in plan_keys:
+                if key not in question_plan:
+                    return jsonify({
+                        'success': False,
+                        'error': f'question_plan.{key} is required'
+                    }), 400
+                question_plan[key] = int(question_plan[key])
+                if question_plan[key] < 0:
+                    return jsonify({
+                        'success': False,
+                        'error': f'question_plan.{key} must be >= 0'
+                    }), 400
+        except (TypeError, ValueError):
+            return jsonify({
+                'success': False,
+                'error': 'question_plan counts must be integers'
+            }), 400
         
-        # Extract token and user_id (required)
         auth_header = request.headers.get('Authorization', '')
-        token = None
-        user_id = None
-        if auth_header:
-            if auth_header.startswith('Bearer '):
-                token = auth_header[7:]
-            else:
-                token = auth_header
-            user_id = extract_user_id_from_token(token)
-            if not user_id:
-                print(f"Warning: Could not extract user ID from token")
-        
-        # Also check if token is in body (frontend may send it there)
-        if not token and data.get('token'):
-            token = data.get('token')
-            user_id = extract_user_id_from_token(token)
-            if not user_id:
-                print(f"Warning: Could not extract user ID from token")
+        token = auth_header[7:] if auth_header.startswith('Bearer ') else (auth_header or None)
+        user_id = str(getattr(request, 'user_id', '') or '') or None
+        if not user_id:
+            print("Warning: Could not extract user ID from verified token")
         
         # Return 401 if token is missing
         if not token:
@@ -1824,27 +1999,29 @@ def generate_random_questions():
             }), 401
         
         generation_id = str(uuid.uuid4())
+        _cleanup_stale_generations()
         
         # Store generation session with auth_token and user_id
-        active_generations[generation_id] = {
-            'status': 'active',
-            'auth_token': token,
-            'user_id': user_id,
-            'progress': {
-                'current': 0,
-                'total': question_plan['total_questions'],
-                'diagram_current': 0,
-                'diagram_total': question_plan['diagram_questions'],
-                'option_diagram_current': 0,
-                'option_diagram_total': question_plan['option_diagram_questions'],
-                'text_only_current': 0,
-                'text_only_total': question_plan['text_only_questions'],
-                'code_current': 0,
-                'code_total': question_plan['code_questions']
-            },
-            'generated_questions': [],
-            'start_time': datetime.now()
-        }
+        with active_generations_lock:
+            active_generations[generation_id] = {
+                'status': 'active',
+                'auth_token': token,
+                'user_id': user_id or '',
+                'progress': {
+                    'current': 0,
+                    'total': question_plan['total_questions'],
+                    'diagram_current': 0,
+                    'diagram_total': question_plan['diagram_questions'],
+                    'option_diagram_current': 0,
+                    'option_diagram_total': question_plan['option_diagram_questions'],
+                    'text_only_current': 0,
+                    'text_only_total': question_plan['text_only_questions'],
+                    'code_current': 0,
+                    'code_total': question_plan['code_questions']
+                },
+                'generated_questions': [],
+                'start_time': datetime.now()
+            }
         
         # Start background generation
         thread = threading.Thread(
@@ -1903,16 +2080,20 @@ def get_generation_progress(generation_id):
       404:
         description: Generation not found
     """
-    if generation_id in active_generations:
-        session = active_generations[generation_id]
-        return jsonify({
-            'success': True,
-            'progress': session['progress'],
-            'status': session['status'],
-            'generated_questions': session.get('generated_questions', [])  # Include generated questions
-        })
-    else:
+    _cleanup_stale_generations()
+    with active_generations_lock:
+        session = active_generations.get(generation_id)
+    if not session:
         return jsonify({'success': False, 'error': 'Generation not found'}), 404
+    # BUG-006: session ownership — only the creator may read progress
+    if session.get('user_id') and str(session.get('user_id')) != str(getattr(request, 'user_id', None)):
+        return jsonify({'success': False, 'error': 'Forbidden: generation belongs to another user'}), 403
+    return jsonify({
+        'success': True,
+        'progress': session['progress'],
+        'status': session['status'],
+        'generated_questions': session.get('generated_questions', [])
+    })
 
 @app.route('/api/stop-generation/<generation_id>', methods=['POST'])
 @token_required
@@ -1942,11 +2123,15 @@ def stop_generation(generation_id):
       404:
         description: Generation not found
     """
-    if generation_id in active_generations:
-        active_generations[generation_id]['status'] = 'stopped'
-        return jsonify({'success': True})
-    else:
-        return jsonify({'success': False, 'error': 'Generation not found'}), 404
+    _cleanup_stale_generations()
+    with active_generations_lock:
+        session = active_generations.get(generation_id)
+        if not session:
+            return jsonify({'success': False, 'error': 'Generation not found'}), 404
+        if session.get('user_id') and str(session.get('user_id')) != str(getattr(request, 'user_id', None)):
+            return jsonify({'success': False, 'error': 'Forbidden: generation belongs to another user'}), 403
+        session['status'] = 'stopped'
+    return jsonify({'success': True})
 
 def generate_questions_background(generation_id, request_data, question_plan):
     """Background function to generate questions with progress updates"""
@@ -1990,41 +2175,42 @@ def generate_questions_background(generation_id, request_data, question_plan):
                 bloom_level_id=bloom_level_id
             )
 
-            if question_data is None:
-                print(f" Question generation skipped due to missing subject/topic data")
+            if not question_data or question_data.get('error'):
+                error_msg = (
+                    question_data.get('error')
+                    if isinstance(question_data, dict) and question_data.get('error')
+                    else 'Failed to retrieve subject/topic names from backend'
+                )
+                print(f" Question generation skipped: {error_msg}")
                 progress['current'] += 1
                 progress[f'{q_type}_current'] += 1
                 session['generated_questions'].append({
                     'id': None,
                     'jkuh': None,
                     'type': q_type,
-                    'error': 'Failed to retrieve subject/topic names from backend'
+                    'error': error_msg
                 })
                 continue
 
-            if question_data:
-                if 'generation_id' not in question_data:
-                    question_data['generation_id'] = generation_id
+            if 'generation_id' not in question_data:
+                question_data['generation_id'] = generation_id
 
-                storage_result = net_backend_service.store_question(
-                    question_data,
-                    auth_token=auth_token,
-                    user_id=user_id,
-                    user_type_id=extract_user_type_id_from_token(auth_token) if auth_token else None
-                )
+            storage_result = net_backend_service.store_question(
+                question_data,
+                auth_token=auth_token,
+                user_id=user_id,
+                user_type_id=extract_user_type_id_from_token(auth_token) if auth_token else None
+            )
 
-                question_id = None
-                jkuh = None
-                if storage_result.get('success'):
-                    question_id = storage_result.get('question_id')
-                    jkuh = storage_result.get('jkuh')
-                    print(f" Question stored successfully with ID: {question_id}, jkuh: {jkuh}")
-                    question_data['question_id'] = question_id
-                    question_data['jkuh'] = jkuh
+            progress['current'] += 1
+            progress[f'{q_type}_current'] += 1
 
-                progress['current'] += 1
-                progress[f'{q_type}_current'] += 1
-
+            if storage_result.get('success'):
+                question_id = storage_result.get('question_id')
+                jkuh = storage_result.get('jkuh')
+                print(f" Question stored successfully with ID: {question_id}, jkuh: {jkuh}")
+                question_data['question_id'] = question_id
+                question_data['jkuh'] = jkuh
                 session['generated_questions'].append({
                     'id': question_id,
                     'jkuh': jkuh,
@@ -2032,25 +2218,26 @@ def generate_questions_background(generation_id, request_data, question_plan):
                     'question': question_data
                 })
             else:
-                print(f" Failed to store question: {storage_result.get('error', 'Unknown error')}")
-                progress['current'] += 1
-                progress[f'{q_type}_current'] += 1
+                storage_error = storage_result.get('error', 'Storage failed')
+                print(f" Failed to store question: {storage_error}")
                 session['generated_questions'].append({
                     'id': None,
                     'jkuh': None,
                     'type': q_type,
                     'question': question_data,
-                    'error': storage_result.get('error', 'Storage failed')
+                    'error': storage_error
                 })
         
-        # Mark as completed
+        # Mark as completed and drop retained JWT (BUG-015)
         if session['status'] != 'stopped':
             session['status'] = 'completed'
+        session['auth_token'] = None
             
     except Exception as e:
         print(f"Background generation error: {str(e)}")
         session['status'] = 'error'
         session['error'] = str(e)
+        session['auth_token'] = None
 
 def generate_single_question(request_data, question_type, auth_token=None, difficulty_level_id=None, bloom_level_id=None):
     """Generate a single question based on type"""
@@ -2194,11 +2381,15 @@ def generate_single_question(request_data, question_type, auth_token=None, diffi
     if question_type == 'diagram':
         enhanced_request['requires_diagram'] = True
         enhanced_request['requires_option_diagrams'] = False
+        enhanced_request['is_programming_question'] = False
     elif question_type == 'option_diagram':
         enhanced_request['requires_diagram'] = False
         enhanced_request['requires_option_diagrams'] = True
+        enhanced_request['is_programming_question'] = False
     elif question_type == 'code':
         enhanced_request['is_programming_question'] = True
+        enhanced_request['requires_diagram'] = False
+        enhanced_request['requires_option_diagrams'] = False
     else:  # text_only
         enhanced_request['requires_diagram'] = False
         enhanced_request['requires_option_diagrams'] = False
@@ -2247,23 +2438,21 @@ def generate_single_question(request_data, question_type, auth_token=None, diffi
                 traceback.print_exc()
                 generated_data['diagram_image_url'] = None
         
-        # Handle option diagrams if needed
+        # Handle option diagrams if needed (A-D order is required for .NET storage)
         if generated_data.get('option_diagram_codes'):
             option_images = []
-            for option, code in generated_data['option_diagram_codes'].items():
+            option_codes = generated_data['option_diagram_codes']
+            for option in ['A', 'B', 'C', 'D']:
+                code = option_codes.get(option)
                 if code:
                     try:
-                        import os
-                        # Set the output folder for diagram images
                         output_folder = app.config['UPLOAD_FOLDER']
                         diagram_result = render_diagram(code, generated_data.get('library_used'), output_folder)
                         
                         # render_diagram() returns a filename string, not a dict
                         if isinstance(diagram_result, str):
-                            # It's a filename, create the full URL path
                             option_images.append(f"/static/images/{diagram_result}")
                         elif isinstance(diagram_result, dict) and diagram_result.get('image_url'):
-                            # Handle dict format if it ever changes
                             option_images.append(diagram_result['image_url'])
                         else:
                             option_images.append(None)
@@ -2425,52 +2614,56 @@ def generate_single_question_endpoint():
         description: Internal server error
     """
     try:
-        # Get request data
-        data = request.get_json()
-        
-        if not data:
+        data, err = require_json_object()
+        if err:
+            body, status = err
+            # Keep generate-question error shape
             return jsonify({
                 "success": False,
-                "error_message": "No request data provided",
+                "error_message": "Request body must be a JSON object",
                 "data": None
-            }), 400
+            }), status
         
-        # Extract Authorization token from request headers
         auth_header = request.headers.get('Authorization', '')
-        token = None
-        user_id = None
-        
-        if auth_header:
-            # Extract token (handle both "Bearer <token>" and just "<token>" formats)
-            if auth_header.startswith('Bearer '):
-                token = auth_header[7:]  # Remove "Bearer " prefix
-            else:
-                token = auth_header
-            
-            # Extract user ID from token
-            user_id = extract_user_id_from_token(token)
-            if not user_id:
-                safe_print(f"Warning: Could not extract user ID from token")
+        token = auth_header[7:] if auth_header.startswith('Bearer ') else (auth_header or None)
+        user_id = str(getattr(request, 'user_id', '') or '') or None
+        if not user_id:
+            safe_print("Warning: Could not extract user ID from verified token")
         
         # Extract required fields
         generation_id = data.get('generation_id')
         subject_id = data.get('subject_id')
         topic_id = data.get('topic_id')
         stream_id_from_payload = coerce_stream_id(data.get('stream_id'))
-        stream_id_from_token = extract_stream_id_from_token(token) if token else None
+        stream_id_from_token = getattr(request, 'stream_id', None) or (
+            extract_stream_id_from_token(token) if token else None
+        )
         effective_stream_id = stream_id_from_payload or stream_id_from_token
-        section_id = data.get('section_id', 0)  # Add section_id with default 0
-        question_type_id = data.get('question_type_id', 1)
-        bloom_level_id = data.get('bloom_level_id', 2)
-        difficulty_level_id = data.get('difficulty_level_id', 3)
-        marks = data.get('marks', 1)
+        try:
+            section_id = int(data.get('section_id', 0) or 0)
+            question_type_id = int(data.get('question_type_id', 1) or 1)
+            bloom_level_id = int(data.get('bloom_level_id', 2) or 2)
+            difficulty_level_id = int(data.get('difficulty_level_id', 2) or 2)  # Default Medium
+            marks = int(data.get('marks', 1) or 1)
+            if subject_id is not None:
+                subject_id = int(subject_id)
+            if topic_id is not None:
+                topic_id = int(topic_id)
+        except (TypeError, ValueError):
+            return jsonify({
+                "success": False,
+                "error_message": "Numeric fields must be integers (subject_id, topic_id, section_id, question_type_id, bloom_level_id, difficulty_level_id, marks)",
+                "data": None
+            }), 400
         generation_prompt = data.get('generation_prompt', '')
         is_aptitude, group_id = get_request_flag_and_group(data)
-        # Fix: Use the correct field name from frontend
-        include_diagram = data.get('requires_diagram', False)
+        # Fix: Use the correct field name from frontend / .NET
+        include_diagram = bool(data.get('requires_diagram', False) or data.get('include_diagram', False))
+        requires_option_diagrams = bool(data.get('requires_option_diagrams', False))
+        is_programming_question = bool(data.get('is_programming_question', False))
         
         # Validate required fields
-        if not all([generation_id, subject_id, topic_id]):
+        if not all([generation_id, subject_id is not None, topic_id is not None]):
             return jsonify({
                 "success": False,
                 "error_message": "Missing required fields: generation_id, subject_id, topic_id",
@@ -2550,8 +2743,8 @@ def generate_single_question_endpoint():
             'marks': marks,
             'custom_prompt': generation_prompt,  # Map generation_prompt to custom_prompt
             'requires_diagram': include_diagram,  # Map include_diagram to requires_diagram
-            'requires_option_diagrams': False,
-            'is_programming_question': False,
+            'requires_option_diagrams': requires_option_diagrams,
+            'is_programming_question': is_programming_question,
             'num_questions': 1,
             'is_aptitude': is_aptitude,
             'group_id': group_id,
@@ -2705,9 +2898,12 @@ def get_generation_status(generation_id):
     """
     try:
         from services.net_backend_service import net_backend_service
+
+        auth_header = request.headers.get('Authorization', '')
+        token = auth_header[7:] if auth_header.startswith('Bearer ') else auth_header
         
-        # Get status from .NET backend
-        status_result = net_backend_service.get_generation_status(generation_id)
+        # Get status from .NET backend (forward caller JWT — BUG-018)
+        status_result = net_backend_service.get_generation_status(generation_id, auth_token=token)
         
         if status_result['success']:
             return jsonify(status_result['status_data']), 200

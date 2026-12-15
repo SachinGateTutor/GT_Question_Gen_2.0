@@ -3,6 +3,7 @@ import os
 from datetime import datetime
 import json
 import re
+from contextlib import contextmanager
 from dotenv import load_dotenv
 
 # Load environment variables
@@ -43,29 +44,49 @@ def get_db_connection():
         print(f"Database connection error: {e}")
         return None
 
-def get_reference_data(table_name):
-    """Get all records from a reference table"""
+
+@contextmanager
+def db_connection():
+    """Context manager that always closes the SQL Server connection (BUG-025)."""
     conn = get_db_connection()
-    if not conn:
-        return []
-    
     try:
-        cursor = conn.cursor()
-        cursor.execute(f"SELECT * FROM {table_name}")
-        rows = cursor.fetchall()
-        
-        # Convert to list of dictionaries
-        columns = [column[0] for column in cursor.description]
-        result = []
-        for row in rows:
-            result.append(dict(zip(columns, row)))
-        
-        cursor.close()
-        conn.close()
-        return result
-    except Exception as e:
-        print(f"Error getting {table_name}: {e}")
+        yield conn
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+ALLOWED_REFERENCE_TABLES = frozenset({
+    'BloomLevel',
+    'DifficultyLevel',
+    'QuestionType',
+    'SectionType',
+})
+
+
+def get_reference_data(table_name):
+    """Get all records from a reference table (allowlisted only — BUG-005)."""
+    if table_name not in ALLOWED_REFERENCE_TABLES:
+        print(f"Error: table_name '{table_name}' is not in ALLOWED_REFERENCE_TABLES")
         return []
+
+    with db_connection() as conn:
+        if not conn:
+            return []
+        try:
+            cursor = conn.cursor()
+            cursor.execute(f"SELECT * FROM [{table_name}]")
+            rows = cursor.fetchall()
+            columns = [column[0] for column in cursor.description]
+            result = [dict(zip(columns, row)) for row in rows]
+            cursor.close()
+            return result
+        except Exception as e:
+            print(f"Error getting {table_name}: {e}")
+            return []
 
 def get_subjects():
     """Get all active subjects"""
@@ -180,37 +201,28 @@ def insert_mcq_question(question_id, data):
     print(f" Debug: diagram_code: {data.get('diagram_code')[:100] if data.get('diagram_code') else 'None'}...")
     options = data.get('options') or []
     
-    # Clean the correct answer to extract just the letter (A, B, C, D)
-    # Fail fast if mapping is ambiguous to avoid storing wrong answer metadata.
-    correct_answer = data.get('correct_answer', '')
-    if correct_answer:
-        # First try to extract just the letter from answers like "A. Option A" or "A"
-        match = re.search(r'^([A-D])', correct_answer.strip())
-        if match:
-            correct_answer = match.group(1)
-        else:
-            # If no letter found, try to find the correct option by matching
-            for i, option in enumerate(options):
-                if option and option in correct_answer:
-                    correct_answer = chr(65 + i)  # Convert to A, B, C, D
-                    break
-            else:
-                # If still no match, try to extract any letter from the answer
-                letter_match = re.search(r'([A-D])', correct_answer.upper())
-                if letter_match:
-                    correct_answer = letter_match.group(1)
-                else:
-                    print(" Error: Could not map correct_answer to A/B/C/D")
-                    return False
-    else:
+    # Clean the correct answer to extract just the letter (A, B, C, D) — BUG-021
+    correct_answer_raw = data.get('correct_answer', '')
+    if not correct_answer_raw:
         print(" Error: Missing correct_answer")
         return False
-    
-    # Ensure correct_answer is always A, B, C, or D
-    if correct_answer not in ['A', 'B', 'C', 'D']:
-        print(f" Error: Invalid normalized correct_answer '{correct_answer}'")
+
+    try:
+        from services.openai_service import resolve_correct_option_index
+        idx = resolve_correct_option_index(options, correct_answer_raw)
+    except Exception:
+        try:
+            from .openai_service import resolve_correct_option_index
+            idx = resolve_correct_option_index(options, correct_answer_raw)
+        except Exception as e:
+            print(f" Error resolving correct_answer: {e}")
+            return False
+
+    if idx is None or not (0 <= idx <= 3):
+        print(f" Error: Could not map correct_answer '{correct_answer_raw}' to A/B/C/D")
         return False
-    
+    correct_answer = chr(65 + idx)
+
     print(f" Debug: Final correct_answer: {correct_answer}")
     
     # Get option images
@@ -913,103 +925,108 @@ def store_cdq_question(data, passage_text, questions):
 
 def get_topic_details(topic_id, subject_id, stream_id, course_id):
     """Get complete topic information for AI analysis"""
-    conn = get_db_connection()
-    if not conn:
-        return None
-    
-    try:
-        cursor = conn.cursor()
-        cursor.execute("""
-            SELECT 
-                t.TopicName,
-                s.SubjectName,
-                st.StreamName,
-                c.CourseName,
-                t.BloomLevelID,
-                bl.LevelName as BloomLevelName
-            FROM TopicMaster t
-            JOIN SubjectMaster s ON t.SubjectID = s.SubjectID
-            JOIN StreamMaster st ON s.StreamID = st.StreamID
-            JOIN CourseMaster c ON st.CourseID = c.CourseID
-            LEFT JOIN BloomLevel bl ON t.BloomLevelID = bl.BloomLevelID
-            WHERE t.TopicID = ? AND s.SubjectID = ?
-        """, (topic_id, subject_id))
-        
-        row = cursor.fetchone()
-        if row:
-            return {
-                'topic_name': row[0],
-                'subject_name': row[1],
-                'stream_name': row[2],
-                'course_name': row[3],
-                'bloom_level_id': row[4],
-                'bloom_level_name': row[5] if row[5] else 'Not Specified'
-            }
-        return None
-        
-    except Exception as e:
-        print(f"Error getting topic details: {e}")
-        return None
-    finally:
-        cursor.close()
-        conn.close() 
+    with db_connection() as conn:
+        if not conn:
+            return None
+        cursor = None
+        try:
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT 
+                    t.TopicName,
+                    s.SubjectName,
+                    st.StreamName,
+                    c.CourseName,
+                    t.BloomLevelID,
+                    bl.LevelName as BloomLevelName
+                FROM TopicMaster t
+                JOIN SubjectMaster s ON t.SubjectID = s.SubjectID
+                JOIN StreamMaster st ON s.StreamID = st.StreamID
+                JOIN CourseMaster c ON st.CourseID = c.CourseID
+                LEFT JOIN BloomLevel bl ON t.BloomLevelID = bl.BloomLevelID
+                WHERE t.TopicID = ? AND s.SubjectID = ?
+            """, (topic_id, subject_id))
+
+            row = cursor.fetchone()
+            if row:
+                return {
+                    'topic_name': row[0],
+                    'subject_name': row[1],
+                    'stream_name': row[2],
+                    'course_name': row[3],
+                    'bloom_level_id': row[4],
+                    'bloom_level_name': row[5] if row[5] else 'Not Specified'
+                }
+            return None
+        except Exception as e:
+            print(f"Error getting topic details: {e}")
+            return None
+        finally:
+            if cursor is not None:
+                try:
+                    cursor.close()
+                except Exception:
+                    pass
 
 def get_topic_name_by_id(topic_id):
     """Get topic name by topic ID"""
-    conn = get_db_connection()
-    if not conn:
-        return None
-    
-    try:
-        cursor = conn.cursor()
-        cursor.execute("SELECT TopicName FROM TopicMaster WHERE TopicID = ?", topic_id)
-        row = cursor.fetchone()
-        if row:
-            return row[0]
-        return None
-    except Exception as e:
-        print(f"Error getting topic name: {e}")
-        return None
-    finally:
-        cursor.close()
-        conn.close()
+    with db_connection() as conn:
+        if not conn:
+            return None
+        cursor = None
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT TopicName FROM TopicMaster WHERE TopicID = ?", topic_id)
+            row = cursor.fetchone()
+            return row[0] if row else None
+        except Exception as e:
+            print(f"Error getting topic name: {e}")
+            return None
+        finally:
+            if cursor is not None:
+                try:
+                    cursor.close()
+                except Exception:
+                    pass
 
 def get_subject_name_by_id(subject_id):
     """Get subject name by subject ID"""
-    conn = get_db_connection()
-    if not conn:
-        return None
-    
-    try:
-        cursor = conn.cursor()
-        cursor.execute("SELECT SubjectName FROM SubjectMaster WHERE SubjectID = ?", subject_id)
-        row = cursor.fetchone()
-        if row:
-            return row[0]
-        return None
-    except Exception as e:
-        print(f"Error getting subject name: {e}")
-        return None
-    finally:
-        cursor.close()
-        conn.close()
+    with db_connection() as conn:
+        if not conn:
+            return None
+        cursor = None
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT SubjectName FROM SubjectMaster WHERE SubjectID = ?", subject_id)
+            row = cursor.fetchone()
+            return row[0] if row else None
+        except Exception as e:
+            print(f"Error getting subject name: {e}")
+            return None
+        finally:
+            if cursor is not None:
+                try:
+                    cursor.close()
+                except Exception:
+                    pass
 
 def get_stream_name_by_id(stream_id):
     """Get stream name by stream ID"""
-    conn = get_db_connection()
-    if not conn:
-        return None
-    
-    try:
-        cursor = conn.cursor()
-        cursor.execute("SELECT StreamName FROM StreamMaster WHERE StreamID = ?", stream_id)
-        row = cursor.fetchone()
-        if row:
-            return row[0]
-        return None
-    except Exception as e:
-        print(f"Error getting stream name: {e}")
-        return None
-    finally:
-        cursor.close()
-        conn.close() 
+    with db_connection() as conn:
+        if not conn:
+            return None
+        cursor = None
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT StreamName FROM StreamMaster WHERE StreamID = ?", stream_id)
+            row = cursor.fetchone()
+            return row[0] if row else None
+        except Exception as e:
+            print(f"Error getting stream name: {e}")
+            return None
+        finally:
+            if cursor is not None:
+                try:
+                    cursor.close()
+                except Exception:
+                    pass 

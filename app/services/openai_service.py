@@ -61,8 +61,13 @@ def select_optimal_model(task_type, complexity_factors):
         str: Reason for selection
     """
     
+    # Env-configurable model tiers (BUG-031); defaults preserve current gateway IDs.
+    model_fast = os.getenv('OPENAI_MODEL_FAST', 'gpt-6-luna')
+    model_standard = os.getenv('OPENAI_MODEL_STANDARD', 'gpt-6.1-terra')
+    model_hard = os.getenv('OPENAI_MODEL_HARD', 'gpt-6-sol')
+
     # Default until task type and difficulty choose a model.
-    selected_model = "gpt-6-luna"
+    selected_model = model_fast
     reason = "Cost-effective default choice"
     
     # Complexity scoring system
@@ -144,10 +149,17 @@ def select_optimal_model(task_type, complexity_factors):
     
     # Factor 5: Bloom Level
     bloom_level = complexity_factors.get('bloom_level_id', 3)
-    if isinstance(bloom_level, str) and bloom_level.isdigit():
+    if bloom_level is None or bloom_level == '':
+        bloom_level = 3
+    elif isinstance(bloom_level, str) and bloom_level.isdigit():
         bloom_level = int(bloom_level)
     elif isinstance(bloom_level, str):
         bloom_level = 3  # Default to Apply level
+    else:
+        try:
+            bloom_level = int(bloom_level)
+        except (TypeError, ValueError):
+            bloom_level = 3
     
     # Higher Bloom levels (4-6) are more complex
     if bloom_level >= 5:
@@ -186,23 +198,23 @@ def select_optimal_model(task_type, complexity_factors):
         or complexity_factors.get('is_programming_question')
     )
     if task_type in cheap_tasks:
-        selected_model = "gpt-6-luna"
-        reason = f"Short task (score: {complexity_score}) - using gpt-6-luna"
+        selected_model = model_fast
+        reason = f"Short task (score: {complexity_score}) - using {model_fast}"
     elif heavier and difficulty == 'easy':
-        selected_model = "gpt-6.1-terra"
-        reason = f"Diagram, code, or passage at Easy (score: {complexity_score}) - using gpt-6.1-terra"
+        selected_model = model_standard
+        reason = f"Diagram, code, or passage at Easy (score: {complexity_score}) - using {model_standard}"
     elif heavier:
-        selected_model = "gpt-6-sol"
-        reason = f"Diagram, code, or passage at {difficulty} (score: {complexity_score}) - using gpt-6-sol"
+        selected_model = model_hard
+        reason = f"Diagram, code, or passage at {difficulty} (score: {complexity_score}) - using {model_hard}"
     elif difficulty == 'hard':
-        selected_model = "gpt-6-sol"
-        reason = f"Hard question (score: {complexity_score}) - using gpt-6-sol"
+        selected_model = model_hard
+        reason = f"Hard question (score: {complexity_score}) - using {model_hard}"
     elif difficulty == 'easy':
-        selected_model = "gpt-6-luna"
-        reason = f"Easy question (score: {complexity_score}) - using gpt-6-luna"
+        selected_model = model_fast
+        reason = f"Easy question (score: {complexity_score}) - using {model_fast}"
     else:
-        selected_model = "gpt-6.1-terra"
-        reason = f"Medium question (score: {complexity_score}) - using gpt-6.1-terra"
+        selected_model = model_standard
+        reason = f"Medium question (score: {complexity_score}) - using {model_standard}"
     
     safe_print(f" Model Selection: {selected_model} - {reason}")
     safe_print(f" Complexity Score: {complexity_score} (Task: {task_type}, Subject: {subject}, Topic: {topic})")
@@ -343,8 +355,10 @@ def generate_mcq_and_diagram(data):
         safe_print(f" Debug: Parsed values - stream: {stream}, subject: {subject}, topic: {topic}")
         safe_print(f" Debug: question_type: {question_type}, requires_diagram: {requires_diagram}, requires_option_diagrams: {requires_option_diagrams}")
         
-        # Determine the best library for diagram generation
-        library_name, library_reason = determine_best_library(subject, topic, requires_diagram)
+        # Determine the best library for diagram generation (main or option diagrams)
+        library_name, library_reason = determine_best_library(
+            subject, topic, requires_diagram or requires_option_diagrams
+        )
         
         # Generate the question with retry mechanism for syntax errors
         max_retries = 2
@@ -550,6 +564,13 @@ Generate ONLY the corrected diagram code without any explanation:
                             )
                             
                             retry_code = retry_response.choices[0].message.content.strip()
+                            if retry_code.startswith('```'):
+                                retry_lines = retry_code.splitlines()
+                                if retry_lines and retry_lines[0].startswith('```'):
+                                    retry_lines = retry_lines[1:]
+                                if retry_lines and retry_lines[-1].strip().startswith('```'):
+                                    retry_lines = retry_lines[:-1]
+                                retry_code = '\n'.join(retry_lines).strip()
                             
                             # Validate the retry code
                             try:
@@ -582,7 +603,8 @@ Generate ONLY the corrected diagram code without any explanation:
                 # Remove A-heavy bias: shuffle options and remap correct letter + option diagram keys
                 parsed_result = apply_mcq_option_shuffle(parsed_result)
                 if parsed_result.get('error'):
-                    return parsed_result
+                    # Consistency / parse errors should retry when attempts remain
+                    raise ValueError(parsed_result.get('error'))
                 
                 # Auto-detect Bloom level if requested
                 bloom_level_id = data.get('bloom_level_id')
@@ -1003,8 +1025,8 @@ def generate_programming_question_prompt(topic, question_type, custom_prompt, di
     import random
     import time
     
-    # Create a seed based on current time to ensure different questions
-    random.seed(time.time())
+    # Local RNG only — never mutate global random state (BUG-032)
+    rng = random.Random(time.time_ns())
     timestamp_variation = int(time.time() * 1000) % 1000
     
     # Enhanced programming question types for maximum diversity
@@ -1061,7 +1083,7 @@ def generate_programming_question_prompt(topic, question_type, custom_prompt, di
         "What practical limitation does this code have?"
     ]
     
-    selected_question_type = random.choice(programming_question_types)
+    selected_question_type = rng.choice(programming_question_types)
     
     # Enhanced programming languages and topics for maximum diversity
     if 'java' in topic.lower():
@@ -1315,8 +1337,8 @@ def generate_diagram_question_prompt(topic, subject, stream, question_type, requ
     import random
     import time
     
-    # Create a seed based on current time to ensure different questions
-    random.seed(time.time())
+    # Local RNG only — never mutate global random state (BUG-032)
+    rng = random.Random(time.time_ns())
     timestamp_variation = int(time.time() * 1000) % 1000
     
     option_diagram_instructions = ""
@@ -1547,18 +1569,18 @@ YOUR RESPONSE MUST HAVE EXACTLY 4 OPTION CODE SECTIONS - NO EXCEPTIONS!
         "Linear Programming", "Optimization Algorithms", "Numerical Methods", "Cryptography"
     ]
     
-    selected_question_type = random.choice(question_types)
-    selected_data_structures = random.sample(data_structures, 4)
+    selected_question_type = rng.choice(question_types)
+    selected_data_structures = rng.sample(data_structures, 4)
     variation_instruction = f"Use variation {timestamp_variation} to ensure uniqueness."
     
     # Get diverse question templates
     diverse_templates = get_diverse_question_templates(topic, subject, stream)
-    selected_template = random.choice(diverse_templates)
+    selected_template = rng.choice(diverse_templates)
     
     # If custom prompt is provided, use custom variations
     if custom_prompt:
         custom_variations = generate_custom_question_variations(custom_prompt, topic, subject)
-        selected_template = random.choice(custom_variations)
+        selected_template = rng.choice(custom_variations)
     
     # Library-specific code structure requirements
     code_structure_requirements = {
@@ -1695,6 +1717,50 @@ IMPORTANT: For mathematical equations, use proper LaTeX notation:
 - **Do not use $$...$$ unless you want a centered block equation.**
 - **Keep explanations as full sentences, not as a list of equations.**
 
+CRITICAL: Generate EXACTLY 4 options (A, B, C, D) - no more, no less.
+CRITICAL: Each option must be a specific, meaningful answer choice - NOT generic labels like "Option A", "Option B".
+CRITICAL: The diagram(s) must be relevant to the question topic.
+"""
+
+    if requires_option_diagrams:
+        prompt += f"""
+CRITICAL FORMAT REQUIREMENTS (OPTION DIAGRAMS):
+- DO NOT include a main PythonCode section
+- Include OptionACode, OptionBCode, OptionCCode, OptionDCode with working {library_name} code
+- Use standard MCQ format with A, B, C, D options
+
+Format your response exactly as follows:
+
+Question: <specific, detailed question using the template with real-world context>
+A. <specific option with technical details>
+B. <specific option with technical details>
+C. <specific option with technical details>
+D. <specific option with technical details>
+Answer: <correct option letter>
+Explanation: <detailed, step-by-step explanation with LaTeX for math where needed.>
+Library: {library_name}
+OptionACode:
+```python
+{get_library_specific_prompt(library_name)}
+```
+OptionBCode:
+```python
+{get_library_specific_prompt(library_name)}
+```
+OptionCCode:
+```python
+{get_library_specific_prompt(library_name)}
+```
+OptionDCode:
+```python
+{get_library_specific_prompt(library_name)}
+```
+
+CRITICAL RULES for each Option*Code block:
+{get_library_rules(library_name)}
+"""
+    else:
+        prompt += f"""
 CRITICAL FORMAT REQUIREMENTS:
 - Generate ONE main diagram (not separate option diagrams)
 - Use standard MCQ format with A, B, C, D options
@@ -1717,22 +1783,13 @@ PythonCode:
 {get_library_specific_prompt(library_name)}
 ```
 
- MANDATORY: You MUST include the PythonCode section with actual working diagram code! 
+ MANDATORY: You MUST include the PythonCode section with actual working diagram code!
  The PythonCode section is REQUIRED - do NOT omit it!
- If you don't include PythonCode, the question will be rejected!
- ALWAYS include the PythonCode section - this is NOT optional!
 
 CRITICAL RULES for the PythonCode:
 {get_library_rules(library_name)}
 
-CRITICAL: Generate EXACTLY 4 options (A, B, C, D) - no more, no less.
 CRITICAL: Generate ONLY ONE main diagram in the PythonCode section - do NOT generate separate option diagrams unless specifically requested.
-CRITICAL: Each option must be a specific, meaningful answer choice - NOT generic labels like "Option A", "Option B". Provide actual answer options related to the question topic.
-CRITICAL: The diagram must be relevant to the question topic. For example:
-- If the question is about binary search trees, show an actual tree structure
-- If the question is about sorting algorithms, show the sorting process
-- If the question is about data structures, show the appropriate structure
-- If the question is about algorithms, show the algorithm steps
 """
     
     if custom_prompt:
@@ -1746,8 +1803,8 @@ def generate_regular_question_prompt(topic, subject, stream, question_type, cust
     import random
     import time
     
-    # Create a seed based on current time to ensure different questions
-    random.seed(time.time())
+    # Local RNG only — never mutate global random state (BUG-032)
+    rng = random.Random(time.time_ns())
     timestamp_variation = int(time.time() * 1000) % 1000
     
     # Enhanced question types for maximum diversity
@@ -1795,7 +1852,7 @@ def generate_regular_question_prompt(topic, subject, stream, question_type, cust
         "Which factor most influences [outcome]?"
     ]
     
-    selected_question_type = random.choice(enhanced_question_types)
+    selected_question_type = rng.choice(enhanced_question_types)
     variation_instruction = f"Use variation {timestamp_variation} to ensure uniqueness."
     
     prompt = f"""
@@ -1982,24 +2039,43 @@ def is_diagram_generation_code(code_snippet):
 def resolve_correct_option_index(options: list, correct_answer: str):
     """
     Map AI 'Answer:' text to index 0-3. Returns None if unambiguous mapping is not possible.
-    Logic aligned with net_backend_service._convert_answer_to_option_letter.
+
+    Only treats A-D as letters when they are standalone (A, A., A), Option A).
+    Never maps answer text like "Binary Search" to 'B' via the first character.
     """
-    if not correct_answer or not options or len(options) < 4:
+    if not correct_answer or not options:
         return None
-    clean = correct_answer.strip().upper()
-    if clean in ("A", "B", "C", "D"):
-        return ord(clean[0]) - ord("A")
-    if len(clean) >= 1 and clean[0] in "ABCD":
-        return ord(clean[0]) - ord("A")
+
+    raw = str(correct_answer).strip()
+    if not raw:
+        return None
+
+    if re.match(r'^[A-D]$', raw, re.IGNORECASE):
+        return ord(raw.upper()) - ord('A')
+
+    letter_pref = re.match(r'^([A-D])\s*[.\)\:](?:\s+.*)?$', raw, re.IGNORECASE)
+    if letter_pref:
+        return ord(letter_pref.group(1).upper()) - ord('A')
+
+    option_pref = re.match(r'^option\s+([A-D])\b', raw, re.IGNORECASE)
+    if option_pref:
+        return ord(option_pref.group(1).upper()) - ord('A')
+
+    clean = raw.upper()
     for i, option in enumerate(options[:4]):
         if option and option.strip().upper() == clean:
             return i
+
+    containment_hits = []
     for i, option in enumerate(options[:4]):
-        if option and clean in option.strip().upper():
-            return i
-    for i, option in enumerate(options[:4]):
-        if option and option.strip().upper() in clean:
-            return i
+        if not option:
+            continue
+        opt = option.strip().upper()
+        if clean and opt and (clean in opt or opt in clean):
+            containment_hits.append(i)
+    if len(containment_hits) == 1:
+        return containment_hits[0]
+
     return None
 
 
@@ -2075,7 +2151,7 @@ def apply_mcq_option_shuffle(parsed_result: dict) -> dict:
             "error": "Could not resolve correct answer for option shuffle",
         }
     perm = [0, 1, 2, 3]
-    random.shuffle(perm)
+    random.Random().shuffle(perm)
     new_options = [options[perm[j]] for j in range(4)]
     new_idx = next(j for j in range(4) if perm[j] == idx)
     new_letter = chr(ord("A") + new_idx)
@@ -2323,19 +2399,32 @@ def parse_openai_response(response_text):
                 library_used = library_used.strip('*').strip()
                 break
         
-        # Extract main diagram code
+        # Extract main diagram code (opening fence after PythonCode:, then matching close)
         python_code_start = None
+        fence_open = None
         python_code_end = None
         for i, line in enumerate(lines):
-            if 'PythonCode:' in line:
+            if python_code_start is None and 'PythonCode:' in line:
                 python_code_start = i
-            elif python_code_start is not None and '```' in line:
-                if python_code_end is None:
-                    python_code_end = i
+                continue
+            if python_code_start is not None and fence_open is None and line.strip().startswith('```'):
+                fence_open = i
+                continue
+            if fence_open is not None and i > fence_open and line.strip().startswith('```'):
+                python_code_end = i
+                break
         
-        if python_code_start is not None and python_code_end is not None:
-            diagram_code_lines = lines[python_code_start + 1:python_code_end]
+        if fence_open is not None and python_code_end is not None:
+            diagram_code_lines = lines[fence_open + 1:python_code_end]
             diagram_code = '\n'.join(diagram_code_lines)
+        elif python_code_start is not None and fence_open is None:
+            # PythonCode: followed by raw code without fences until next section
+            collected = []
+            for line in lines[python_code_start + 1:]:
+                if line.strip().startswith(('Question:', 'Library:', 'OptionACode:', 'OptionBCode:', 'OptionCCode:', 'OptionDCode:', 'Explanation:', 'Answer:')):
+                    break
+                collected.append(line)
+            diagram_code = '\n'.join(collected).strip() or None
         
         # Fallback: Look for any code block if no PythonCode section found
         if not diagram_code:
@@ -3299,6 +3388,27 @@ def generate_replacement_question(subject, topic, difficulty_level, bloom_level,
         if library_name:
             error_patterns = get_library_error_patterns(library_name)
         
+        python_code_section = ""
+        if requires_diagram:
+            python_code_section = (
+                "PythonCode:\n```python\n"
+                f"[Simple, error-free {library_name} code using 'output.png' filename]\n```"
+            )
+
+        working_template_section = ""
+        if working_template:
+            working_template_section = (
+                "- Working Template:\n```python\n"
+                f"{working_template}\n```"
+            )
+
+        error_patterns_section = ""
+        if error_patterns:
+            pattern_lines = "\n".join(
+                f"  • {pattern}: {fix}" for pattern, fix in error_patterns.items()
+            )
+            error_patterns_section = f"- Common Error Patterns to Avoid:\n{pattern_lines}"
+
         replacement_prompt = f"""
 Generate a brand new {subject} question about {topic} for {difficulty_level} difficulty level.
 
@@ -3319,12 +3429,12 @@ D. [Option D]
 Answer: [A/B/C/D]
 Explanation: [Detailed explanation]
 {"Library: " + library_name if requires_diagram and library_name else ""}
-{f"PythonCode:\n```python\n[Simple, error-free {library_name} code using 'output.png' filename]\n```" if requires_diagram else ""}
+{python_code_section}
 
 **Library-Specific Guidelines:**
 {f"- Library: {library_name}" if library_name else ""}
-{f"- Working Template:\n```python\n{working_template}\n```" if working_template else ""}
-{f"- Common Error Patterns to Avoid:\n" + "\n".join([f"  • {pattern}: {fix}" for pattern, fix in error_patterns.items()]) if error_patterns else ""}
+{working_template_section}
+{error_patterns_section}
 
 **Important Rules:**
 - Create a completely different question concept

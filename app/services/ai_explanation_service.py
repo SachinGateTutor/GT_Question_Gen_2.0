@@ -12,7 +12,14 @@ from datetime import datetime
 
 class AIExplanationService:
     def __init__(self):
-        self.client = get_openai_client()
+        self._client = None
+
+    @property
+    def client(self):
+        """Lazy OpenAI client so missing OPENAI_API_KEY does not crash import (BUG-028)."""
+        if self._client is None:
+            self._client = get_openai_client()
+        return self._client
     
     def generate_question_explanation(self, question_data: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -115,13 +122,16 @@ class AIExplanationService:
     
     def _explanation_model(self, question_data: Dict[str, Any]):
         """Easy and Medium explanations use Terra. Hard explanations use Sol."""
+        import os
         band = _difficulty_band({
             'difficulty_level_id': question_data.get('difficulty_level_id'),
             'difficulty_level': question_data.get('difficulty_level', 'Medium'),
         })
+        hard_model = os.getenv('OPENAI_MODEL_HARD', 'gpt-6-sol')
+        standard_model = os.getenv('OPENAI_MODEL_STANDARD', 'gpt-6.1-terra')
         if band == 'hard':
-            return "gpt-6-sol", "PragyaAI (GPT-6 Sol)"
-        return "gpt-6.1-terra", "PragyaAI (GPT-6.1 Terra)"
+            return hard_model, f"PragyaAI ({hard_model})"
+        return standard_model, f"PragyaAI ({standard_model})"
 
     def _format_ai_explanation(self, raw_response: str, question_data: Dict[str, Any], model_label: str = "PragyaAI (GPT-6.1 Terra)") -> Dict[str, Any]:
         """Format the AI response into structured sections"""
@@ -257,8 +267,9 @@ class AIExplanationService:
             Respond with only: Easy, Medium, or Hard
             """
             
+            import os
             response = self.client.chat.completions.create(
-                model="gpt-6-luna",
+                model=os.getenv('OPENAI_MODEL_FAST', 'gpt-6-luna'),
                 reasoning_effort="none",
                 messages=[{"role": "user", "content": prompt}],
                 max_completion_tokens=10,
@@ -286,8 +297,9 @@ class AIExplanationService:
             Give a clear, logical step-by-step approach to solve this problem.
             """
             
+            import os
             response = self.client.chat.completions.create(
-                model="gpt-6-luna",
+                model=os.getenv('OPENAI_MODEL_FAST', 'gpt-6-luna'),
                 reasoning_effort="none",
                 messages=[{"role": "user", "content": prompt}],
                 max_completion_tokens=500,
@@ -310,8 +322,9 @@ class AIExplanationService:
             Provide practical study tips and strategies.
             """
             
+            import os
             response = self.client.chat.completions.create(
-                model="gpt-6-luna",
+                model=os.getenv('OPENAI_MODEL_FAST', 'gpt-6-luna'),
                 reasoning_effort="none",
                 messages=[{"role": "user", "content": prompt}],
                 max_completion_tokens=300,

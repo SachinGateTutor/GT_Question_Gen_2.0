@@ -21,9 +21,9 @@ def render(code: str, output_path: str):
         code = re.sub(r'palette=[\'"]([^\'"]*)[\'"]', r'palette="\1"', code)
         code = re.sub(r'hue=[\'"]([^\'"]*)[\'"]', r'hue="\1"', code)
         
-        # Fix common seaborn color issues
-        code = re.sub(r'c=[\'"][^\'\"]*[\'"]', r'color="blue"', code)
-        code = re.sub(r'p=[\'"][^\'\"]*[\'"]', r'palette="viridis"', code)
+        # Fix common seaborn color issues (word-boundary safe — avoid loc=/cmap= corruption)
+        code = re.sub(r'(?<![\w])c=[\'"][^\'\"]*[\'"]', r'color="blue"', code)
+        code = re.sub(r'(?<![\w])palette=[\'"][^\'\"]*[\'"]', r'palette="viridis"', code)
         
         # Fix buffer references - use proper filename only, not full path
         filename = os.path.basename(output_path)
@@ -148,24 +148,34 @@ def render(code: str, output_path: str):
         max_retries = 2
         for attempt in range(max_retries + 1):
             try:
+                # Capture current figure count so we can save before any plt.close() in LLM code
                 exec(code, exec_globals)
-                
-                # Save image directly to output path
-                plt.savefig(output_path, bbox_inches='tight', dpi=300)
-                plt.close()  # Close the figure to free memory
-                print(f" Seaborn diagram saved as: {os.path.basename(output_path)}")
-                return os.path.basename(output_path)
+
+                # Prefer an existing open figure; avoid blank save after LLM called plt.close()
+                fig_nums = plt.get_fignums()
+                if fig_nums:
+                    plt.figure(fig_nums[-1])
+                    plt.savefig(output_path, bbox_inches='tight', dpi=300)
+                    plt.close('all')
+                    print(f" Seaborn diagram saved as: {os.path.basename(output_path)}")
+                    return os.path.basename(output_path)
+
+                if os.path.exists(output_path):
+                    print(f" Seaborn diagram saved as: {os.path.basename(output_path)}")
+                    return os.path.basename(output_path)
+
+                raise Exception("No seaborn figure was produced")
                 
             except Exception as e:
                 error_message = str(e)
                 print(f" Seaborn diagram generation error (attempt {attempt + 1}/{max_retries + 1}): {error_message}")
+                plt.close('all')
                 
                 if attempt < max_retries:
                     print(f" Attempting AI-powered code correction...")
                     
                     # Try AI-powered error correction
                     try:
-                        # Extract context from code comments or use defaults
                         subject = "General"
                         topic = "Data Visualization"
                         
@@ -184,12 +194,7 @@ def render(code: str, output_path: str):
                         
                         if correction_success and corrected_code != code:
                             print(f" AI provided corrected seaborn code, attempting execution...")
-                            
-                            # Apply seaborn-specific fixes to corrected code
-                            corrected_code = apply_seaborn_fixes(corrected_code, output_path)
-                            
-                            # Update code for next iteration
-                            code = corrected_code
+                            code = apply_seaborn_fixes(corrected_code, output_path)
                             continue
                         else:
                             print(f" AI correction failed or provided same code")
@@ -197,25 +202,34 @@ def render(code: str, output_path: str):
                     except Exception as ai_error:
                         print(f" AI correction failed: {ai_error}")
                     
-                    # Fallback: basic error pattern fixes
+                    # Fallback: apply seaborn fixes and retry (BUG-024)
                     print(f" Trying basic seaborn error fixes...")
+                    fixed_code = apply_seaborn_fixes(code, output_path)
+                    if fixed_code != code:
+                        code = fixed_code
+                        continue
                     
                 else:
                     print(f" All retry attempts failed for seaborn diagram generation")
-                    plt.close()  # Clean up any open figures
+                    plt.close('all')
                     return None
         
     except Exception as e:
         print(f' Seaborn diagram generation error: {e}')
         traceback.print_exc()
+        plt.close('all')
         return None 
 
 def apply_seaborn_fixes(code, output_path):
     """Apply standard seaborn code fixes and transformations"""
     
-    # Fix common seaborn color issues
-    code = re.sub(r'c=[\'"][^\'\"]*[\'"]', r'color="blue"', code)
-    code = re.sub(r'p=[\'"][^\'\"]*[\'"]', r'palette="viridis"', code)
+    # Fix common seaborn color issues (avoid corrupting loc=/cmap=)
+    code = re.sub(r'(?<![\w])c=[\'"][^\'\"]*[\'"]', r'color="blue"', code)
+    code = re.sub(r'(?<![\w])palette=[\'"][^\'\"]*[\'"]', r'palette="viridis"', code)
+    # Prefer saving to the real output path; strip premature plt.close()
+    code = re.sub(r'plt\.close\s*\([^)]*\)', '# plt.close deferred', code)
+    filename = os.path.basename(output_path)
+    code = re.sub(r'plt\.savefig\([\'"][^\'"]*.png[\'"]', f'plt.savefig("{filename}"', code)
     
     # Fix buffer references - use proper filename only, not full path
     filename = os.path.basename(output_path)

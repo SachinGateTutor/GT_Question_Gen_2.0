@@ -42,8 +42,8 @@ def detect_diagram_type(code):
     """Detect diagram type using pattern matching (simplified version of diagram_renderer's ML approach)"""
     code_lower = code.lower()
     
-    # PlantUML patterns
-    if any(pattern in code_lower for pattern in ['@startuml', 'plantuml', 'uml']):
+    # PlantUML is detected but not supported by renderers (handled in render_diagram)
+    if any(pattern in code_lower for pattern in ['@startuml', 'plantuml']):
         return 'plantuml'
     
     # Existing library patterns
@@ -70,6 +70,10 @@ def detect_diagram_type(code):
 def render_diagram(code, library_name=None, output_folder=None):
     """Render diagram using the specified library with automatic detection"""
     
+    if not output_folder:
+        print(" Diagram generation error: output_folder is required")
+        return None
+
     # Ensure the output directory exists
     os.makedirs(output_folder, exist_ok=True)
     
@@ -77,6 +81,10 @@ def render_diagram(code, library_name=None, output_folder=None):
     if library_name is None:
         library_name = detect_diagram_type(code)
         print(f" Auto-detected diagram type: {library_name}")
+
+    if library_name == 'plantuml':
+        print(" PlantUML is not supported by the Python renderer pipeline; failing fast")
+        return None
     
     filename = f"{library_name}_{uuid.uuid4().hex[:8]}.png"
     filepath = os.path.join(output_folder, filename)
@@ -101,9 +109,9 @@ def render_diagram(code, library_name=None, output_folder=None):
             tr = _get_turtle_renderer()
             if tr is None:
                 print(
-                    " Turtle renderer skipped (tkinter/turtle not available); using schemdraw fallback"
+                    " Turtle renderer unavailable (tkinter/turtle missing); not falling back to schemdraw for turtle code"
                 )
-                return schemdraw_renderer.render(code, filepath)
+                return None
             return tr.render(code, filepath)
         else:
             print(f" Unknown library: {library_name}, falling back to schemdraw")

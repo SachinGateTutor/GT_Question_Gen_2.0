@@ -3,7 +3,7 @@ flask-cors==4.0.0
 flasgger==0.9.7.1
 openai>=1.40.0,<2
 schemdraw==0.19
-matplotlib==3.7.2
+matplotlib==3.11.2
 networkx==3.5
 graphviz==0.20.1
 plotly==6.9.0

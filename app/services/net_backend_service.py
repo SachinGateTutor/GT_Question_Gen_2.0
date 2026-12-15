@@ -2,7 +2,8 @@ import requests
 import json
 import logging
 import os
-from datetime import datetime
+import threading
+from datetime import datetime, timezone
 from typing import Dict, Any, Optional
 from dotenv import load_dotenv
 
@@ -88,11 +89,25 @@ class NetBackendService:
     def __init__(self, base_url: str = None):
         # Get base URL from environment variable or use default
         self.base_url = base_url or os.getenv('NET_BACKEND_URL', 'http://192.168.0.102:5125')
-        self.session = requests.Session()
-        self.session.headers.update({
+        # Thread-local sessions avoid sharing one Session across workers (BUG-030)
+        self._local = threading.local()
+        self._default_headers = {
             'Content-Type': 'application/json',
             'Accept': 'application/json'
-        })
+        }
+
+    @property
+    def session(self) -> requests.Session:
+        sess = getattr(self._local, 'session', None)
+        if sess is None:
+            sess = requests.Session()
+            sess.headers.update(self._default_headers)
+            self._local.session = sess
+        return sess
+
+    @staticmethod
+    def _utc_now_iso() -> str:
+        return datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
     
     def health_check(self) -> Dict[str, Any]:
         """Check if .NET backend is available"""
@@ -205,7 +220,7 @@ class NetBackendService:
                 'addedBy': 0,
                 'isAIGenerated': True,
                 'diagramCode': question_data.get('diagram_code') or None,
-                'createdDate': datetime.now().isoformat() + 'Z',
+                'createdDate': self._utc_now_iso(),
                 'questionsGeneratedBy': user_id or '',  # User ID from JWT token
                 'SourceSystem': 'PragyaAI',
                 'sourceQuestionID': 0,  # 0 for new questions
@@ -410,76 +425,54 @@ class NetBackendService:
             }
     
     def _extract_user_type_id_from_token(self, token: str) -> Optional[int]:
-        """Read user_type_id from a JWT payload without verifying the signature."""
+        """Read user_type_id from a cryptographically verified JWT (BUG-008)."""
         if not token:
             return None
         try:
-            import base64
-            if token.startswith('Bearer '):
-                token = token[7:]
-            parts = token.split('.')
-            if len(parts) != 3:
+            import jwt as pyjwt
+            raw = token[7:] if token.startswith('Bearer ') else token
+            secret = (os.getenv('JWT_SECRET') or os.getenv('SECRET_KEY') or '').strip()
+            if not secret:
+                logger.warning("Cannot extract user_type_id: JWT secret not configured")
                 return None
-            payload = parts[1]
-            padding = 4 - len(payload) % 4
-            if padding != 4:
-                payload += '=' * padding
-            decoded = json.loads(base64.urlsafe_b64decode(payload))
+            decoded = pyjwt.decode(raw, secret, algorithms=["HS256"])
             for key in ('user_type_id', 'userTypeId', 'UserTypeID', 'UserTypeId', 'usertypeid'):
                 if key in decoded and decoded[key] is not None:
                     return int(decoded[key])
-        except (TypeError, ValueError, json.JSONDecodeError, Exception):
-            logger.warning("Could not extract user_type_id from auth token")
+        except Exception:
+            logger.warning("Could not extract user_type_id from verified auth token")
         return None
 
     def _convert_answer_to_option_letter(self, correct_answer: str, options: list) -> Optional[str]:
-        """Convert the correct answer text to option letter (A, B, C, D)"""
+        """Convert the correct answer text to option letter (A, B, C, D).
+
+        Only treats A-D as letters when standalone (A, A., Option A).
+        Never maps text like "Binary Search" to 'B' via the first character.
+        """
         if not correct_answer or not options:
             logger.warning(f"Missing correct_answer or options. correct_answer: {correct_answer}, options: {options}")
             return None
-        
-        # Clean the answer text (remove LaTeX, extra spaces, etc.)
-        clean_answer = correct_answer.strip().upper()
-        
-        # First check: If the answer is already a valid option letter (A, B, C, D)
-        if clean_answer in ['A', 'B', 'C', 'D']:
-            logger.info(f"Answer is already a letter: {clean_answer}")
-            return clean_answer
-        
-        # Second check: If answer starts with a letter followed by period or space (e.g., "A.", "B ", "C:")
-        if len(clean_answer) >= 1 and clean_answer[0] in ['A', 'B', 'C', 'D']:
-            letter = clean_answer[0]
-            logger.info(f"Extracted letter from answer: {letter} (from '{correct_answer}')")
-            return letter
-        
-        # Third check: Find which option matches the correct answer text (exact match)
-        for i, option in enumerate(options):
-            if option and option.strip() == clean_answer:
-                letter = chr(65 + i)  # Convert 0,1,2,3 to A,B,C,D
-                logger.info(f"Found exact match for answer text at index {i}: {letter}")
+
+        try:
+            from .openai_service import resolve_correct_option_index
+            idx = resolve_correct_option_index(options, correct_answer)
+            if idx is not None and 0 <= idx <= 3:
+                letter = chr(65 + idx)
+                logger.info(f"Mapped correct answer to letter: {letter}")
                 return letter
-        
-        # Fourth check: Try partial matching (answer text is contained in option)
-        for i, option in enumerate(options):
-            if option and clean_answer in option.strip():
-                letter = chr(65 + i)  # Convert 0,1,2,3 to A,B,C,D
-                logger.info(f"Found partial match for answer text at index {i}: {letter}")
-                return letter
-        
-        # Fifth check: Try reverse partial matching (option text is contained in answer)
-        for i, option in enumerate(options):
-            if option and option.strip() in clean_answer:
-                letter = chr(65 + i)  # Convert 0,1,2,3 to A,B,C,D
-                logger.info(f"Found reverse partial match for answer text at index {i}: {letter}")
-                return letter
-        
-        # If still no match, fail fast to avoid storing incorrect answer metadata
+        except Exception as e:
+            logger.warning(f"resolve_correct_option_index failed: {e}")
+
         logger.error(f"CRITICAL: Could not match correct answer '{correct_answer}' to any option. Options: {options}.")
         return None
     
-    def get_generation_status(self, generation_id: str) -> Dict[str, Any]:
+    def get_generation_status(self, generation_id: str, auth_token: str = None) -> Dict[str, Any]:
         """Get generation status from .NET backend"""
         try:
+            headers = {}
+            if auth_token:
+                headers['Authorization'] = f'Bearer {auth_token}'
+
             # Try multiple possible status endpoints
             status_endpoints = [
                 f"/api/question-master/generation-status/{generation_id}",
@@ -491,6 +484,7 @@ class NetBackendService:
                 try:
                     response = self.session.get(
                         f"{self.base_url}{endpoint}",
+                        headers=headers,
                         timeout=15  # Increased timeout
                     )
                     
@@ -568,7 +562,7 @@ class NetBackendService:
                         item_id = (item.get('subjectId') or 
                                  item.get('SubjectID') or
                                  item.get('subject_id'))
-                        if item_id == subject_id:
+                        if _coerce_positive_id(item_id) == _coerce_positive_id(subject_id):
                             subject_data = item
                             break
                     
@@ -732,7 +726,7 @@ class NetBackendService:
             subject_data = None
             for item in subjects:
                 item_id = item.get('subjectId') or item.get('SubjectID') or item.get('subject_id')
-                if item_id == subject_id:
+                if _coerce_positive_id(item_id) == _coerce_positive_id(subject_id):
                     subject_data = item
                     break
 
@@ -803,7 +797,7 @@ class NetBackendService:
             topic_data = None
             for item in topics:
                 item_id = item.get('topicId') or item.get('TopicID') or item.get('topic_id')
-                if item_id == topic_id:
+                if _coerce_positive_id(item_id) == _coerce_positive_id(topic_id):
                     topic_data = item
                     break
 
@@ -962,7 +956,7 @@ class NetBackendService:
                         item_id = (item.get('topicId') or 
                                  item.get('TopicID') or
                                  item.get('topic_id'))
-                        if item_id == topic_id:
+                        if _coerce_positive_id(item_id) == _coerce_positive_id(topic_id):
                             topic_data = item
                             break
                     
