@@ -524,7 +524,42 @@ class NetBackendService:
                 'error': str(e)
             }
     
-    def get_subject_by_id(self, subject_id: int, auth_token: str = None, stream_id: Optional[int] = None, is_aptitude: bool = False, group_id: Optional[int] = None, section_id: Optional[int] = None) -> Dict[str, Any]:
+    def _try_course_stream_group_subject_fallback(
+        self,
+        subject_id: int,
+        course_id: Optional[int],
+        stream_id: Optional[int],
+        group_id: Optional[int],
+        auth_token: str = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Return a successful course/stream/group subject lookup, or None if unavailable/failed."""
+        resolved_course_id = _coerce_positive_id(course_id)
+        resolved_stream_id = coerce_stream_id(stream_id)
+        resolved_group_id = _coerce_positive_id(group_id)
+        if not all([resolved_course_id, resolved_stream_id, resolved_group_id]):
+            return None
+
+        fallback = self.get_course_stream_group_subject_by_id(
+            subject_id,
+            resolved_course_id,
+            resolved_stream_id,
+            resolved_group_id,
+            auth_token=auth_token,
+        )
+        if fallback.get('success') and fallback.get('subject_name'):
+            return fallback
+        return None
+
+    def get_subject_by_id(
+        self,
+        subject_id: int,
+        auth_token: str = None,
+        stream_id: Optional[int] = None,
+        is_aptitude: bool = False,
+        group_id: Optional[int] = None,
+        section_id: Optional[int] = None,
+        course_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
         """Get subject information by ID from .NET backend unified endpoint"""
         try:
             if is_aptitude:
@@ -538,7 +573,22 @@ class NetBackendService:
 
             resolved_section_id = coerce_section_id(section_id)
             if resolved_section_id is not None:
-                return self.get_section_subject_by_id(subject_id, resolved_section_id, auth_token=auth_token)
+                section_result = self.get_section_subject_by_id(
+                    subject_id, resolved_section_id, auth_token=auth_token
+                )
+                if section_result.get('success') and section_result.get('subject_name'):
+                    return section_result
+
+                fallback = self._try_course_stream_group_subject_fallback(
+                    subject_id, course_id, stream_id, group_id, auth_token=auth_token
+                )
+                if fallback is not None:
+                    logger.info(
+                        f"Section subject lookup failed for subject_id={subject_id}; "
+                        f"resolved via course/stream/group fallback"
+                    )
+                    return fallback
+                return section_result
 
             headers = {}
             if auth_token:
@@ -574,6 +624,11 @@ class NetBackendService:
                     
                     if not subject_data:
                         logger.warning(f"Subject {subject_id} not found in array response")
+                        fallback = self._try_course_stream_group_subject_fallback(
+                            subject_id, course_id, stream_id, group_id, auth_token=auth_token
+                        )
+                        if fallback is not None:
+                            return fallback
                         return {
                             'success': False,
                             'error': 'Subject not found in response array',
@@ -601,6 +656,11 @@ class NetBackendService:
                     }
                 else:
                     logger.warning(f"Subject {subject_id} response missing subjectName field")
+                    fallback = self._try_course_stream_group_subject_fallback(
+                        subject_id, course_id, stream_id, group_id, auth_token=auth_token
+                    )
+                    if fallback is not None:
+                        return fallback
                     return {
                         'success': False,
                         'error': 'Missing subjectName in response',
@@ -608,6 +668,11 @@ class NetBackendService:
                     }
             else:
                 logger.warning(f"Failed to get subject {subject_id}: {response.status_code} - {_log_safe(response.text)}")
+                fallback = self._try_course_stream_group_subject_fallback(
+                    subject_id, course_id, stream_id, group_id, auth_token=auth_token
+                )
+                if fallback is not None:
+                    return fallback
                 return {
                     'success': False,
                     'error': f"HTTP {response.status_code}",
@@ -616,6 +681,96 @@ class NetBackendService:
                 
         except Exception as e:
             logger.error(f"Error getting subject {subject_id}: {str(e)}")
+            return {
+                'success': False,
+                'error': str(e),
+                'subject_name': None
+            }
+
+    def get_course_stream_group_subject_by_id(
+        self,
+        subject_id: int,
+        course_id: int,
+        stream_id: int,
+        group_id: int,
+        auth_token: str = None,
+    ) -> Dict[str, Any]:
+        """Find one subject in the course/stream/group subject list."""
+        try:
+            headers = {}
+            if auth_token:
+                headers['Authorization'] = f'Bearer {auth_token}'
+
+            response = self.session.get(
+                f"{self.base_url}/api/SubjectUnified/course/{int(course_id)}/stream/{int(stream_id)}/group/{int(group_id)}",
+                headers=headers,
+                timeout=10
+            )
+
+            if response.status_code != 200:
+                logger.warning(
+                    f"Failed course/stream/group subjects lookup "
+                    f"(course={course_id}, stream={stream_id}, group={group_id}): "
+                    f"{response.status_code} - {_log_safe(response.text)}"
+                )
+                return {
+                    'success': False,
+                    'error': f"HTTP {response.status_code}",
+                    'subject_name': None
+                }
+
+            subjects = _records_from_response(response.json(), ('subjects', 'data', 'items'))
+            if subjects is None:
+                return {
+                    'success': False,
+                    'error': 'Invalid course/stream/group subjects response format',
+                    'subject_name': None
+                }
+
+            expected_id = _coerce_positive_id(subject_id)
+            subject_data = None
+            for item in subjects:
+                if _item_id(item, ('subjectId', 'SubjectID', 'subject_id')) == expected_id:
+                    subject_data = item
+                    break
+
+            if not subject_data:
+                return {
+                    'success': False,
+                    'error': (
+                        f'Subject not found for course {course_id}, '
+                        f'stream {stream_id}, group {group_id}'
+                    ),
+                    'subject_name': None
+                }
+
+            subject_name = (
+                subject_data.get('subjectName')
+                or subject_data.get('SubjectName')
+                or subject_data.get('subject_name')
+            )
+            if not subject_name:
+                return {
+                    'success': False,
+                    'error': 'Missing subjectName in course/stream/group subject response',
+                    'subject_name': None
+                }
+
+            logger.info(
+                f"Retrieved subject name: {_log_safe(subject_name)} "
+                f"for subject_id: {subject_id} "
+                f"(course={course_id}, stream={stream_id}, group={group_id})"
+            )
+            return {
+                'success': True,
+                'subject_id': expected_id or subject_id,
+                'subject_name': subject_name,
+                'data': subject_data
+            }
+        except Exception as e:
+            logger.error(
+                f"Error getting course/stream/group subject {subject_id}: {str(e)}"
+            )
             return {
                 'success': False,
                 'error': str(e),

@@ -214,6 +214,26 @@ def extract_stream_id_from_token(token: str) -> Optional[int]:
     return None
 
 
+def extract_course_id_from_token(token: str) -> Optional[int]:
+    """
+    Extract course ID from JWT token.
+    Returns course ID as int if available, otherwise None.
+    """
+    payload = decode_jwt_token(token)
+    if not payload:
+        return None
+
+    course_keys = ['course_id', 'courseId', 'CourseID', 'CourseId']
+    for key in course_keys:
+        if key in payload:
+            try:
+                course_id = int(payload[key])
+                return course_id if course_id > 0 else None
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
 def verify_jwt_signature(token: str) -> Optional[dict]:
     """
     Cryptographically verify the JWT token signature and expiration using PyJWT.
@@ -559,7 +579,8 @@ def generate():
                     stream_id=coerce_stream_id(data.get('stream_id')),
                     is_aptitude=is_aptitude,
                     group_id=group_id,
-                    section_id=data.get('section_id', data.get('sectionId'))
+                    section_id=data.get('section_id', data.get('sectionId')),
+                    course_id=data.get('course_id', data.get('courseId')),
                 )
                 if subject_res.get('success'):
                     subject_name = subject_res.get('subject_name')
@@ -1680,7 +1701,8 @@ def analyze_topic():
                 stream_id=stream_id,
                 is_aptitude=is_aptitude,
                 group_id=group_id,
-                section_id=data.get('section_id', data.get('sectionId'))
+                section_id=data.get('section_id', data.get('sectionId')),
+                course_id=course_id,
             )
             if subject_result.get('success') and subject_result.get('subject_name'):
                 subject_name = subject_result['subject_name']
@@ -2070,6 +2092,7 @@ def generate_single_question(request_data, question_type, auth_token=None, diffi
     topic_id = request_data.get('topic_id')
     stream_id = coerce_stream_id(request_data.get('stream_id'))
     section_id = request_data.get('section_id', request_data.get('sectionId'))
+    course_id = request_data.get('course_id', request_data.get('courseId'))
     is_aptitude, group_id = get_request_flag_and_group(request_data)
     
     if not stream_id and auth_token:
@@ -2078,6 +2101,9 @@ def generate_single_question(request_data, question_type, auth_token=None, diffi
             enhanced_request['stream_id'] = stream_id
     elif stream_id:
         enhanced_request['stream_id'] = stream_id
+
+    if not course_id and auth_token:
+        course_id = extract_course_id_from_token(auth_token)
     
     subject_name = None
     topic_name = None
@@ -2095,7 +2121,8 @@ def generate_single_question(request_data, question_type, auth_token=None, diffi
                 stream_id=stream_id,
                 is_aptitude=is_aptitude,
                 group_id=group_id,
-                section_id=section_id
+                section_id=section_id,
+                course_id=course_id,
             )
             print(f" Debug: Subject fetch result for subject_id {subject_id}: {subject_result}")
             if subject_result.get('success') and subject_result.get('subject_name'):
@@ -2459,6 +2486,9 @@ def generate_single_question_endpoint():
         stream_id_from_payload = coerce_stream_id(data.get('stream_id'))
         stream_id_from_token = extract_stream_id_from_token(token) if token else None
         effective_stream_id = stream_id_from_payload or stream_id_from_token
+        course_id = data.get('course_id', data.get('courseId'))
+        if not course_id and token:
+            course_id = extract_course_id_from_token(token)
         section_id = data.get('section_id', 0)  # Add section_id with default 0
         question_type_id = data.get('question_type_id', 1)
         bloom_level_id = data.get('bloom_level_id', 2)
@@ -2490,7 +2520,8 @@ def generate_single_question_endpoint():
             stream_id=effective_stream_id,
             is_aptitude=is_aptitude,
             group_id=group_id,
-            section_id=section_id
+            section_id=section_id,
+            course_id=course_id,
         )
         if subject_result.get('success') and subject_result.get('subject_name'):
             subject_name = subject_result['subject_name']
