@@ -283,6 +283,19 @@ def _stream_id_from_payload(payload: Optional[dict]) -> Optional[int]:
     return None
 
 
+def _course_id_from_payload(payload: Optional[dict]) -> Optional[int]:
+    if not payload:
+        return None
+    for key in ('course_id', 'courseId', 'CourseID', 'CourseId'):
+        if key in payload and payload[key] is not None:
+            try:
+                course_id = int(payload[key])
+                return course_id if course_id > 0 else None
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
 def extract_user_type_id_from_token(token: str) -> Optional[int]:
     """Extract user type ID from a cryptographically verified JWT (BUG-008)."""
     return _user_type_id_from_payload(verify_jwt_signature(token) if token else None)
@@ -291,6 +304,11 @@ def extract_user_type_id_from_token(token: str) -> Optional[int]:
 def extract_stream_id_from_token(token: str) -> Optional[int]:
     """Extract stream ID from a cryptographically verified JWT (BUG-008)."""
     return _stream_id_from_payload(verify_jwt_signature(token) if token else None)
+
+
+def extract_course_id_from_token(token: str) -> Optional[int]:
+    """Extract course ID from a cryptographically verified JWT."""
+    return _course_id_from_payload(verify_jwt_signature(token) if token else None)
 
 
 def _is_admin_payload(payload: Optional[dict]) -> bool:
@@ -349,6 +367,7 @@ def token_required(f):
         request.jwt_payload = payload
         request.user_type_id = _user_type_id_from_payload(payload)
         request.stream_id = _stream_id_from_payload(payload)
+        request.course_id = _course_id_from_payload(payload)
         return f(*args, **kwargs)
     return decorated
 
@@ -672,7 +691,8 @@ def generate():
                     stream_id=coerce_stream_id(data.get('stream_id')),
                     is_aptitude=is_aptitude,
                     group_id=group_id,
-                    section_id=data.get('section_id', data.get('sectionId'))
+                    section_id=data.get('section_id', data.get('sectionId')),
+                    course_id=data.get('course_id', data.get('courseId')),
                 )
                 if subject_res.get('success'):
                     subject_name = subject_res.get('subject_name')
@@ -1836,7 +1856,8 @@ def analyze_topic():
                 stream_id=stream_id,
                 is_aptitude=is_aptitude,
                 group_id=group_id,
-                section_id=data.get('section_id', data.get('sectionId'))
+                section_id=data.get('section_id', data.get('sectionId')),
+                course_id=course_id,
             )
             if subject_result.get('success') and subject_result.get('subject_name'):
                 subject_name = subject_result['subject_name']
@@ -2257,6 +2278,7 @@ def generate_single_question(request_data, question_type, auth_token=None, diffi
     topic_id = request_data.get('topic_id')
     stream_id = coerce_stream_id(request_data.get('stream_id'))
     section_id = request_data.get('section_id', request_data.get('sectionId'))
+    course_id = request_data.get('course_id', request_data.get('courseId'))
     is_aptitude, group_id = get_request_flag_and_group(request_data)
     
     if not stream_id and auth_token:
@@ -2265,6 +2287,9 @@ def generate_single_question(request_data, question_type, auth_token=None, diffi
             enhanced_request['stream_id'] = stream_id
     elif stream_id:
         enhanced_request['stream_id'] = stream_id
+
+    if not course_id and auth_token:
+        course_id = extract_course_id_from_token(auth_token)
     
     subject_name = None
     topic_name = None
@@ -2282,7 +2307,8 @@ def generate_single_question(request_data, question_type, auth_token=None, diffi
                 stream_id=stream_id,
                 is_aptitude=is_aptitude,
                 group_id=group_id,
-                section_id=section_id
+                section_id=section_id,
+                course_id=course_id,
             )
             print(f" Debug: Subject fetch result for subject_id {subject_id}: {subject_result}")
             if subject_result.get('success') and subject_result.get('subject_name'):
@@ -2639,6 +2665,11 @@ def generate_single_question_endpoint():
             extract_stream_id_from_token(token) if token else None
         )
         effective_stream_id = stream_id_from_payload or stream_id_from_token
+        course_id = data.get('course_id', data.get('courseId'))
+        if not course_id:
+            course_id = getattr(request, 'course_id', None) or (
+                extract_course_id_from_token(token) if token else None
+            )
         try:
             section_id = int(data.get('section_id', 0) or 0)
             question_type_id = int(data.get('question_type_id', 1) or 1)
@@ -2649,10 +2680,14 @@ def generate_single_question_endpoint():
                 subject_id = int(subject_id)
             if topic_id is not None:
                 topic_id = int(topic_id)
+            if course_id is not None and course_id != '':
+                course_id = int(course_id)
+                if course_id <= 0:
+                    course_id = None
         except (TypeError, ValueError):
             return jsonify({
                 "success": False,
-                "error_message": "Numeric fields must be integers (subject_id, topic_id, section_id, question_type_id, bloom_level_id, difficulty_level_id, marks)",
+                "error_message": "Numeric fields must be integers (subject_id, topic_id, section_id, question_type_id, bloom_level_id, difficulty_level_id, marks, course_id)",
                 "data": None
             }), 400
         generation_prompt = data.get('generation_prompt', '')
@@ -2683,7 +2718,8 @@ def generate_single_question_endpoint():
             stream_id=effective_stream_id,
             is_aptitude=is_aptitude,
             group_id=group_id,
-            section_id=section_id
+            section_id=section_id,
+            course_id=course_id,
         )
         if subject_result.get('success') and subject_result.get('subject_name'):
             subject_name = subject_result['subject_name']
