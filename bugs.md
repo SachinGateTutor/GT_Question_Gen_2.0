@@ -250,7 +250,7 @@ This document maintains a living record of:
 - **Severity**: `Medium` | **Status**: `Resolved`
 - **Locations**: `app/main.py` `active_generations_lock` / `_cleanup_stale_generations`
 - **Symptom / Root Cause**: Completed/stopped sessions are never evicted from `active_generations`, retaining full question lists and plaintext JWT `auth_token` strings indefinitely without a `threading.Lock`. Multi-worker deployments also lose session state across processes.
-- **How It Was Tackled**: Added `threading.Lock`, TTL eviction (`ACTIVE_GENERATION_TTL_SECONDS`), and clear `auth_token` on completion/stop/error. Multi-worker Redis still optional.
+- **How It Was Tackled**: Added `threading.Lock`, TTL eviction (`ACTIVE_GENERATION_TTL_SECONDS`), and clear `auth_token` on completion/stop/error. Finished sessions stay pollable until TTL so `/api/generation-progress` can return the final payload instead of 404. Multi-worker Redis still optional.
 
 #### `BUG-016` — `generate_single_question` Option-Diagram Order & Code Flag Leak
 - **Severity**: `Medium` | **Status**: `Resolved`
