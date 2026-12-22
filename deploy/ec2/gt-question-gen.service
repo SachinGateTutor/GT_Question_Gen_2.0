@@ -11,7 +11,8 @@ EnvironmentFile=/opt/GT_Question_Gen_2.0/.env
 Environment=MPLBACKEND=Agg
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONIOENCODING=utf-8
-ExecStart=/opt/GT_Question_Gen_2.0/venv/bin/waitress-serve --host=0.0.0.0 --port=5000 main:app
+# Bind to localhost only; Nginx proxies publicly (BUG-044). Increase threads for OpenAI/diagram latency.
+ExecStart=/opt/GT_Question_Gen_2.0/venv/bin/waitress-serve --host=127.0.0.1 --port=5000 --threads=16 main:app
 Restart=always
 RestartSec=5
 

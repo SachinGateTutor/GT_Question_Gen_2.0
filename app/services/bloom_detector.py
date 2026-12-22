@@ -148,23 +148,23 @@ def update_question_bloom_level(question_id, bloom_level_id):
         bloom_level_id (int): The detected Bloom level ID
     """
     try:
-        from .db_service import get_db_connection
+        from .db_service import db_connection
         
-        conn = get_db_connection()
-        if not conn:
-            print(" Database connection failed")
-            return False
-        
-        cursor = conn.cursor()
-        cursor.execute("""
-            UPDATE QuestionMaster 
-            SET BloomLevelID = ? 
-            WHERE QuestionID = ?
-        """, (bloom_level_id, question_id))
-        
-        conn.commit()
-        cursor.close()
-        conn.close()
+        with db_connection() as conn:
+            if not conn:
+                print(" Database connection failed")
+                return False
+            
+            cursor = conn.cursor()
+            try:
+                cursor.execute("""
+                    UPDATE QuestionMaster 
+                    SET BloomLevelID = ? 
+                    WHERE QuestionID = ?
+                """, (bloom_level_id, question_id))
+                conn.commit()
+            finally:
+                cursor.close()
         
         print(f" Updated question {question_id} with Bloom level {bloom_level_id}")
         return True

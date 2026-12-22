@@ -5,7 +5,6 @@ import traceback
 import re
 import numpy as np
 import pandas as pd
-from sklearn.metrics import confusion_matrix, roc_curve, auc, precision_recall_curve
 from ..openai_service import ai_correct_diagram_code
 
 def render(code: str, output_path: str):
@@ -20,8 +19,9 @@ def render(code: str, output_path: str):
         try:
             namespace = {'go': go, 'pio': pio}
             
-            # Add common imports to namespace
+            # Lazy sklearn import only when needed (BUG-028)
             try:
+                from sklearn.metrics import confusion_matrix, roc_curve, auc, precision_recall_curve
                 namespace.update({
                     'np': np,
                     'pd': pd,
@@ -31,6 +31,7 @@ def render(code: str, output_path: str):
                     'precision_recall_curve': precision_recall_curve
                 })
             except ImportError:
+                namespace.update({'np': np, 'pd': pd})
                 print(" Warning: Some imports not available")
             
             exec(code, namespace)
@@ -91,7 +92,7 @@ def render(code: str, output_path: str):
                     if fixed_code != code:
                         code = fixed_code
                         continue
-                except:
+                except Exception:
                     pass
             else:
                 print(f" All retry attempts failed for plotly diagram generation")
@@ -100,85 +101,25 @@ def render(code: str, output_path: str):
 def apply_plotly_fixes(code, output_path):
     """Apply standard plotly code fixes and transformations"""
     
-    # Fix color specifications for plotly
-    code = re.sub(r'color=[\'"]([^\'"]*)[\'"]', r'color="\1"', code)
-    code = re.sub(r'colorscale=[\'"]([^\'"]*)[\'"]', r'colorscale="\1"', code)
-    code = re.sub(r'line_color=[\'"]([^\'"]*)[\'"]', r'line_color="\1"', code)
+    # Fix color specifications for plotly — word-boundary safe where possible
+    code = re.sub(r'(?<![\w])color=[\'"]([^\'"]*)[\'"]', r'color="\1"', code)
+    code = re.sub(r'(?<![\w])colorscale=[\'"]([^\'"]*)[\'"]', r'colorscale="\1"', code)
+    code = re.sub(r'(?<![\w])line_color=[\'"]([^\'"]*)[\'"]', r'line_color="\1"', code)
     
-    # Fix common plotly color issues
-    code = re.sub(r'c=[\'"]([^\'"]*)[\'"]', r'color="\1"', code)
-    code = re.sub(r'cs=[\'"]([^\'"]*)[\'"]', r'colorscale="\1"', code)
-    code = re.sub(r'lc=[\'"]([^\'"]*)[\'"]', r'line_color="\1"', code)
-    
-    # Fix buffer references - use proper filename only, not full path
-    filename = os.path.basename(output_path)
+    # Remove BytesIO buffer patterns that conflict with file output
     code = re.sub(r'^[ \t]*buffer\s*=\s*(?:io\.)?BytesIO\(\)\s*\n?', '', code, flags=re.M)
-    code = re.sub(r'\bbuffer\b', f'"{filename}"', code)
     
-    # Fix hardcoded PNG filenames in pio.write_image() calls
-    code = re.sub(r'pio\.write_image\(fig, [\'"][^\'"]*.png[\'"]', f'pio.write_image(fig, "{filename}"', code)
-    
-    # Add missing imports if needed
-    if 'import plotly.graph_objects as go' not in code and 'go.' in code:
+    # Ensure common imports exist
+    if 'import plotly' not in code and 'go.' in code and 'import plotly.graph_objects' not in code:
         code = 'import plotly.graph_objects as go\n' + code
-    if 'import plotly.io as pio' not in code and 'pio.' in code:
+    if 'pio.' in code and 'import plotly.io' not in code:
         code = 'import plotly.io as pio\n' + code
-    if 'import numpy as np' not in code and 'np.' in code:
-        code = 'import numpy as np\n' + code
-    if 'import pandas as pd' not in code and 'pd.' in code:
-        code = 'import pandas as pd\n' + code
-    
+
     return code
 
 def fix_common_syntax_errors(code: str) -> str:
     """Fix common syntax errors in plotly code"""
-    
-    # Fix missing colons after for loops (only at start of line, not comments)
-    code = re.sub(r'^(\s*)for\s+([^:\n#]+)\s*\n(\s*)', r'\1for \2:\n\3', code, flags=re.MULTILINE)
-    
-    # Fix missing colons after if statements (only at start of line, not comments)
-    code = re.sub(r'^(\s*)if\s+([^:\n#]+)\s*\n(\s*)', r'\1if \2:\n\3', code, flags=re.MULTILINE)
-    
-    # Fix missing colons after while loops (only at start of line, not comments)
-    code = re.sub(r'^(\s*)while\s+([^:\n#]+)\s*\n(\s*)', r'\1while \2:\n\3', code, flags=re.MULTILINE)
-    
-    # Fix missing colons after def statements (only at start of line, not comments)
-    code = re.sub(r'^(\s*)def\s+([^:\n#]+)\s*\n(\s*)', r'\1def \2:\n\3', code, flags=re.MULTILINE)
-    
-    # Fix missing colons after class statements (only at start of line, not comments)
-    code = re.sub(r'^(\s*)class\s+([^:\n#]+)\s*\n(\s*)', r'\1class \2:\n\3', code, flags=re.MULTILINE)
-    
-    # Fix missing colons after for loops (end of line)
-    code = re.sub(r'^(\s*)for\s+([^:#]+)\s*$', r'\1for \2:\n\1    pass', code, flags=re.MULTILINE)
-    
-    # Fix missing colons after if statements (end of line)
-    code = re.sub(r'^(\s*)if\s+([^:#]+)\s*$', r'\1if \2:\n\1    pass', code, flags=re.MULTILINE)
-    
-    # Fix missing colons after while loops (end of line)
-    code = re.sub(r'^(\s*)while\s+([^:#]+)\s*$', r'\1while \2:\n\1    pass', code, flags=re.MULTILINE)
-    
-    # Fix missing colons after def statements (end of line)
-    code = re.sub(r'^(\s*)def\s+([^:#]+)\s*$', r'\1def \2:\n\1    pass', code, flags=re.MULTILINE)
-    
-    # Fix missing colons after class statements (end of line)
-    code = re.sub(r'^(\s*)class\s+([^:#]+)\s*$', r'\1class \2:\n\1    pass', code, flags=re.MULTILINE)
-    
-    # Fix unmatched parentheses by adding missing closing parentheses
-    open_parens = code.count('(')
-    close_parens = code.count(')')
-    if open_parens > close_parens:
-        code += ')' * (open_parens - close_parens)
-    
-    # Fix unmatched brackets by adding missing closing brackets
-    open_brackets = code.count('[')
-    close_brackets = code.count(']')
-    if open_brackets > close_brackets:
-        code += ']' * (open_brackets - close_brackets)
-    
-    # Fix unmatched braces by adding missing closing braces  
-    open_braces = code.count('{')
-    close_braces = code.count('}')
-    if open_braces > close_braces:
-        code += '}' * (open_braces - close_braces)
-    
-    return code 
+    code = code.replace(',,', ',')
+    code = re.sub(r',\s*\)', ')', code)
+    code = re.sub(r',\s*\]', ']', code)
+    return code
