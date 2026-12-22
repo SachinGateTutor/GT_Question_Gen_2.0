@@ -83,7 +83,7 @@ def _require_jwt_secret() -> str:
 
 
 def _cleanup_stale_generations() -> None:
-    """Evict finished/old generation sessions and drop retained JWT tokens."""
+    """Evict TTL-expired generation sessions; keep finished jobs pollable until then."""
     now = datetime.now()
     with active_generations_lock:
         stale_ids = []
@@ -93,7 +93,8 @@ def _cleanup_stale_generations() -> None:
             if isinstance(start_time, datetime):
                 age_ok = (now - start_time).total_seconds() <= ACTIVE_GENERATION_TTL_SECONDS
             status = session.get('status')
-            if status in ('completed', 'stopped', 'error') or not age_ok:
+            # Keep completed/stopped/error sessions until TTL so clients can read the final payload.
+            if not age_ok:
                 stale_ids.append(gen_id)
             elif session.get('auth_token') and status != 'active':
                 session['auth_token'] = None
