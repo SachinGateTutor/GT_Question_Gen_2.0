@@ -29,10 +29,10 @@ This document maintains a living record of:
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | Security & Authentication | 5 | 1 | 0 | 0 | 0 | 2 |
 | Flask API & Backend Logic | 6 | 0 | 0 | 0 | 2 | 3 |
-| Services & Diagram Renderers | 8 | 0 | 2 | 1 | 0 | 1 |
+| Services & Diagram Renderers | 9 | 0 | 2 | 1 | 0 | 1 |
 | Frontend UI (`index`, `review`, `admin`) | 0 | 0 | 0 | 0 | 0 | 8 |
 | Setup, Config & Deployment | 2 | 0 | 1 | 0 | 0 | 4 |
-| **Total** | **21** | **1** | **3** | **1** | **2** | **18** |
+| **Total** | **22** | **1** | **3** | **1** | **2** | **18** |
 
 > **Production context (2026-03-05):** Live stack is React Native → .NET → Flask AI service. Repo HTML pages are not the production frontend. Live Flask APIs: `/api/generate-question`, `/api/explain-question`, `/api/analyze-topic`, `/api/generate-random`.
 
@@ -105,12 +105,13 @@ This document maintains a living record of:
 ### `RES-008` — Schemdraw Self-Healing Rewrite Corruption
 - **Status**: `Resolved`
 - **Area**: Diagram Rendering (`schemdraw`)
-- **Locations**: `app/services/renderers/schemdraw_renderer.py:118-122, 160-163, 242-246, 316-364, 421-422`
-- **Problem Found**: Repeated regex rewrites compounded syntax errors across retries, stripped valid positioning methods, and corrupted `elm.Rect` when matching `elm.R`.
+- **Locations**: `app/services/renderers/schemdraw_renderer.py`
+- **Problem Found**: Repeated regex rewrites compounded syntax errors across retries, stripped valid positioning methods, and corrupted `elm.Rect` when matching `elm.R`. The later `_schemdraw_compiles()` skip was incomplete: `apply_basic_cleaning()` still ran first and removed valid `.start`/`.end`/`.in1` anchors, rewrote `d.add(...)`, and dropped `var = d += ...` node variables before the compile check.
 - **How It Was Tackled**:
   - Preserved `original_source` across retries so failed rewrites do not compound.
   - Added `_schemdraw_compiles()` pre-check to skip aggressive rewrites on already valid Python.
   - Implemented `_strip_method_call()` for nested parentheses and added word-boundary `\b` regexes for element names.
+  - Follow-up: cleaning now keeps Schemdraw 0.19 anchors, rewrites `d.add(...)` with balanced parentheses, and preserves node variables. See `RES-013`.
 
 ### `RES-009` — MCQ Option `A`-Position Bias, Contradictory Explanations & Silent `'A'` Default
 - **Status**: `Resolved`
@@ -147,6 +148,18 @@ This document maintains a living record of:
 - **How It Was Tackled**:
   - Clamped recommended totals to `8-100` and forced `code_questions = 0` via `_topic_allows_code_questions()` for non-coding subjects.
   - Used `response_format={"type": "json_object"}` with fallback retry and `_parse_ai_json_object()` / `_extract_json_object()` fence stripping.
+
+### `RES-013` — Electrical Schematic Quality: Anchors, Real Gates, White PNGs, Prompt/Regex Damage
+- **Status**: `Resolved`
+- **Area**: Diagram Rendering / Electrical Schematics
+- **Locations**: `app/services/renderers/schemdraw_renderer.py`, `app/services/renderers/matplotlib_renderer.py`, `app/services/openai_service.py`, `tools/verify_electrical_diagrams.py`
+- **Problem Found**: Generated circuit diagrams lost device anchors, drew logic gates as rectangles, retried failed RLC parts as plain lines, emitted transparent PNGs, and had analog topics lumped into digital-logic prompt rules. Matplotlib `c=`/`fc=`/`ec=` rewrites also turned `legend(loc=...)` into `locolor=`.
+- **How It Was Tackled**:
+  - Schemdraw cleaning now preserves `.start`/`.end`/`.in1`/`.out`, maps aliases to real `schemdraw.logic` gates, exposes `schemdraw.flow`, and composites opaque white padded PNGs.
+  - Retry simplification no longer replaces resistors, capacitors, inductors, batteries, or grounds with `elm.Line()`.
+  - OpenAI routing/prompts now split analog vs logic rules, keep `loc=`/`color=`, and send circuits, plots, and block diagrams to schemdraw, matplotlib, and graphviz respectively.
+  - Added a narrow quality gate for empty Rect/Box callouts, inverted op-amp feedback, blank/non-white PNGs, and one label-overlap retry. Comparator/Schmitt topics skip the linear-amplifier feedback rule.
+- **Verification**: `python tools/verify_electrical_diagrams.py` rendered inverting/non-inverting op-amps, RLC/Thevenin, BJT/diode, logic gates, and a Matplotlib `legend(loc='upper right')` plot as opaque white non-blank PNGs.
 
 ---
 
@@ -301,10 +314,11 @@ This document maintains a living record of:
 - **How It Was Tackled**: Tracks opening vs closing fences after `PythonCode:` and extracts only the inner block.
 
 #### `BUG-023` — Destructive Regex Rewrites Corrupt Valid Python in Renderers & `openai_service.py`
-- **Severity**: `High` | **Status**: `Open` (partial: seaborn/plotly/pillow word-boundary fixes applied; broader AST rewrite still open)
-- **Locations**: `app/services/openai_service.py:3784-3788, 3839-3860`, `app/services/renderers/matplotlib_renderer.py:45-47, 142-144`, `seaborn_renderer.py:25-26, 38, 217-218`, `plotly_renderer.py:109`, `pillow_renderer.py:18-20`, `schemdraw_renderer.py:119-122, 390, 395-397`
+- **Severity**: `High` | **Status**: `Open` (partial: electrical/schemdraw/matplotlib `c=`/`fc=`/`ec=`/`D=`/`Q=`/`clk=` word-boundary fixes applied; seaborn/plotly/pillow and remaining AST rewrite still open)
+- **Locations**: `app/services/openai_service.py` matplotlib/schemdraw repair branches, `app/services/renderers/matplotlib_renderer.py`, `seaborn_renderer.py`, `plotly_renderer.py`, `pillow_renderer.py`
 - **Symptom / Root Cause**: Unanchored regex replacements (`c=`, `p=`, `f=`, `fc=`, `ec=`, `D=`, `Q=`, `clk=`) corrupt legitimate kwargs (`loc=` -> `locolor=`, `cmap=` -> `cmapalette=`, `ID=`), strip keyword names creating `SyntaxError`, corrupt `sns.lineplot(data=df, ...)`, break indented `plt.savefig(...)`, and truncate nested `d.add(...)` calls in Schemdraw.
-- **Recommended Fix**: Add word boundaries (`(?<![\w])`) on all parameter regexes, preserve leading indentation when rewriting `plt.savefig`, and prefer AST-based transforms or AI repair over blind regex stripping.
+- **How It Was Tackled / Remaining**: Matplotlib `c=`/`fc=`/`ec=` and schemdraw `clk=`/`D=`/`Q=` are now word-bounded; schemdraw `d.add(...)` uses a balanced-paren rewrite; matplotlib repair no longer strips `color=`/`facecolor=`/`edgecolor=`. Remaining open items are seaborn/plotly/pillow regexes, indented `plt.savefig` preservation, and a broader AST-based rewrite.
+- **Recommended Fix**: Add word boundaries (`(?<![\w])`) on all remaining parameter regexes, preserve leading indentation when rewriting `plt.savefig`, and prefer AST-based transforms or AI repair over blind regex stripping.
 
 #### `BUG-024` — Blank or Hardcoded Placeholder Output in `seaborn`, `pillow`, and `turtle` Renderers
 - **Severity**: `High` | **Status**: `Resolved`

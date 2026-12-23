@@ -42,10 +42,10 @@ def render(code: str, output_path: str):
     code = re.sub(r'facecolor=[\'"]([^\'"]*)[\'"]', r'facecolor="\1"', code)
     code = re.sub(r'edgecolor=[\'"]([^\'"]*)[\'"]', r'edgecolor="\1"', code)
     
-    # Fix common matplotlib color issues
-    code = re.sub(r'c=[\'"]([^\'"]*)[\'"]', r'color="\1"', code)
-    code = re.sub(r'fc=[\'"]([^\'"]*)[\'"]', r'facecolor="\1"', code)
-    code = re.sub(r'ec=[\'"]([^\'"]*)[\'"]', r'edgecolor="\1"', code)
+    # Fix common matplotlib color issues. Word-bound so loc=/facecolor= stay intact.
+    code = re.sub(r'(?<![\w])c=[\'"]([^\'"]*)[\'"]', r'color="\1"', code)
+    code = re.sub(r'(?<![\w])fc=[\'"]([^\'"]*)[\'"]', r'facecolor="\1"', code)
+    code = re.sub(r'(?<![\w])ec=[\'"]([^\'"]*)[\'"]', r'edgecolor="\1"', code)
     
     # Fix malformed parameter names (common AI mistakes)
     code = re.sub(r'edgedgedgecolor=[\'"]([^\'"]*)[\'"]', r'edgecolor="\1"', code)  # Fix triple "edge" with quotes
@@ -141,13 +141,13 @@ def render(code: str, output_path: str):
         for line in lines:
             if "plt.savefig" in line:
                 savefig_found = True
-                new_lines.append(f"plt.savefig(r'{output_path}')\n")
+                new_lines.append(f"plt.savefig(r'{output_path}', facecolor='white', bbox_inches='tight')\n")
             else:
                 new_lines.append(line)
 
         if not savefig_found:
             new_lines.append("\nimport matplotlib.pyplot as plt\n")
-            new_lines.append(f"plt.savefig(r'{output_path}')\n")
+            new_lines.append(f"plt.savefig(r'{output_path}', facecolor='white', bbox_inches='tight')\n")
 
         f.seek(0)
         f.writelines(new_lines)
@@ -212,122 +212,148 @@ def render(code: str, output_path: str):
     with open(temp_path, 'w', encoding='utf-8') as f:
         f.write(code)
 
+    def _force_white_savefig(path: str) -> None:
+        with open(path, 'r', encoding='utf-8') as handle:
+            lines = handle.readlines()
+        rewritten = []
+        savefig_found = False
+        for line in lines:
+            if "plt.savefig" in line:
+                savefig_found = True
+                rewritten.append(f"plt.savefig(r'{output_path}', facecolor='white', bbox_inches='tight')\n")
+            else:
+                rewritten.append(line)
+        if not savefig_found:
+            rewritten.append("\nimport matplotlib.pyplot as plt\n")
+            rewritten.append(f"plt.savefig(r'{output_path}', facecolor='white', bbox_inches='tight')\n")
+        with open(path, 'w', encoding='utf-8') as handle:
+            handle.writelines(rewritten)
+
     # Run the file safely with retry mechanism
     max_retries = 2
-    for attempt in range(max_retries + 1):
-        try:
-            runpy.run_path(temp_path)
-            
-            # Check if the file was actually created
-            if os.path.exists(output_path):
-                print(f" Matplotlib diagram saved as: {os.path.basename(output_path)}")
-                # Clean up temp file only after successful execution
-                if os.path.exists(temp_path):
-                    os.remove(temp_path)
-                return os.path.basename(output_path)
-            else:
-                # Look for any newly created PNG files
-                
-                # IMPROVED VERSION: Check both current and output directories
-                output_dir = os.path.dirname(output_path) if output_path else ""
-                current_dir = os.getcwd()
-                
-                print(f" Debug: Searching for PNG files in current dir: {current_dir}")
-                png_files_current = glob.glob("*.png")
-                png_files_output = []
-                
-                # Safely check output directory if it exists and is different
-                if output_dir and os.path.exists(output_dir) and os.path.abspath(output_dir) != os.path.abspath(current_dir):
-                    try:
-                        print(f" Debug: Searching for PNG files in output dir: {output_dir}")
-                        png_files_output = glob.glob(os.path.join(output_dir, "*.png"))
-                    except Exception as e:
-                        print(f" Warning: Could not scan output directory {output_dir}: {e}")
-                        png_files_output = []
-                
-                png_files = png_files_current + [os.path.basename(f) for f in png_files_output]
-                print(f" Debug: Found PNG files: current={len(png_files_current)}, output={len(png_files_output)}")
-                if png_files:
-                    # Move the first PNG file found to the output path
-                    source_file = png_files[0]
-                    shutil.move(source_file, output_path)
-                    print(f" Matplotlib diagram found and moved: {os.path.basename(output_path)}")
+    try:
+        for attempt in range(max_retries + 1):
+            try:
+                runpy.run_path(temp_path)
+
+                # Check if the file was actually created
+                if os.path.exists(output_path):
+                    print(f" Matplotlib diagram saved as: {os.path.basename(output_path)}")
                     # Clean up temp file only after successful execution
                     if os.path.exists(temp_path):
                         os.remove(temp_path)
                     return os.path.basename(output_path)
                 else:
-                    print(" No matplotlib diagram file generated")
-                    # Clean up temp file
+                    # Look for any newly created PNG files
+
+                    # IMPROVED VERSION: Check both current and output directories
+                    output_dir = os.path.dirname(output_path) if output_path else ""
+                    current_dir = os.getcwd()
+
+                    print(f" Debug: Searching for PNG files in current dir: {current_dir}")
+                    png_files_current = glob.glob("*.png")
+                    png_files_output = []
+
+                    # Safely check output directory if it exists and is different
+                    if output_dir and os.path.exists(output_dir) and os.path.abspath(output_dir) != os.path.abspath(current_dir):
+                        try:
+                            print(f" Debug: Searching for PNG files in output dir: {output_dir}")
+                            png_files_output = glob.glob(os.path.join(output_dir, "*.png"))
+                        except Exception as e:
+                            print(f" Warning: Could not scan output directory {output_dir}: {e}")
+                            png_files_output = []
+
+                    png_files = png_files_current + [os.path.basename(f) for f in png_files_output]
+                    print(f" Debug: Found PNG files: current={len(png_files_current)}, output={len(png_files_output)}")
+                    if png_files:
+                        # Move the first PNG file found to the output path
+                        source_file = png_files[0]
+                        shutil.move(source_file, output_path)
+                        print(f" Matplotlib diagram found and moved: {os.path.basename(output_path)}")
+                        # Clean up temp file only after successful execution
+                        if os.path.exists(temp_path):
+                            os.remove(temp_path)
+                        return os.path.basename(output_path)
+                    else:
+                        print(" No matplotlib diagram file generated")
+                        # Clean up temp file
+                        if os.path.exists(temp_path):
+                            os.remove(temp_path)
+                        return None
+
+            except Exception as e:
+                error_message = str(e)
+                print(f" Matplotlib diagram generation error (attempt {attempt + 1}/{max_retries + 1}): {error_message}")
+
+                if attempt < max_retries:
+                    print(f" Attempting AI-powered code correction...")
+
+                    # Try AI-powered error correction
+                    try:
+
+                        # Extract subject and topic from the code context (simple heuristic)
+                        subject = "General"  # Default
+                        topic = "Data Visualization"  # Default
+
+                        # Try to extract more context from code comments
+                        if '# Subject:' in code:
+                            subject = code.split('# Subject:')[1].split('\n')[0].strip()
+                        if '# Topic:' in code:
+                            topic = code.split('# Topic:')[1].split('\n')[0].strip()
+
+                        corrected_code, correction_success = ai_correct_diagram_code(
+                            original_code=code,
+                            error_message=error_message,
+                            library_name="matplotlib",
+                            subject=subject,
+                            topic=topic
+                        )
+
+                        if correction_success and corrected_code != code:
+                            print(f" AI provided corrected code, attempting execution...")
+
+                            # Apply our standard fixes to the corrected code
+                            corrected_code = apply_matplotlib_fixes(corrected_code, output_path)
+
+                            # Write corrected code to temp file
+                            with open(temp_path, 'w', encoding='utf-8') as f:
+                                f.write(corrected_code)
+                            _force_white_savefig(temp_path)
+
+                            # Update code variable for next iteration
+                            code = corrected_code
+                            continue
+                        else:
+                            print(f" AI correction failed or provided same code, trying standard fixes...")
+
+                    except Exception as ai_error:
+                        print(f" AI correction failed: {ai_error}")
+
+                    # Fallback to standard syntax error fixes
+                    print(f" Trying standard syntax error fixes...")
+                    try:
+                        fixed_code = fix_common_syntax_errors(code)
+                        if fixed_code != code:
+                            with open(temp_path, 'w', encoding='utf-8') as f:
+                                f.write(fixed_code)
+                            _force_white_savefig(temp_path)
+                            code = fixed_code
+                            continue
+                    except:
+                        pass
+                else:
+                    print(f" All retry attempts failed for matplotlib diagram generation")
+                    traceback.print_exc()
+                    # Clean up temp file on final failure
                     if os.path.exists(temp_path):
                         os.remove(temp_path)
                     return None
-                    
-        except Exception as e:
-            error_message = str(e)
-            print(f" Matplotlib diagram generation error (attempt {attempt + 1}/{max_retries + 1}): {error_message}")
-            
-            if attempt < max_retries:
-                print(f" Attempting AI-powered code correction...")
-                
-                # Try AI-powered error correction
-                try:
-                    
-                    # Extract subject and topic from the code context (simple heuristic)
-                    subject = "General"  # Default
-                    topic = "Data Visualization"  # Default
-                    
-                    # Try to extract more context from code comments
-                    if '# Subject:' in code:
-                        subject = code.split('# Subject:')[1].split('\n')[0].strip()
-                    if '# Topic:' in code:
-                        topic = code.split('# Topic:')[1].split('\n')[0].strip()
-                    
-                    corrected_code, correction_success = ai_correct_diagram_code(
-                        original_code=code,
-                        error_message=error_message,
-                        library_name="matplotlib",
-                        subject=subject,
-                        topic=topic
-                    )
-                    
-                    if correction_success and corrected_code != code:
-                        print(f" AI provided corrected code, attempting execution...")
-                        
-                        # Apply our standard fixes to the corrected code
-                        corrected_code = apply_matplotlib_fixes(corrected_code, output_path)
-                        
-                        # Write corrected code to temp file
-                        with open(temp_path, 'w', encoding='utf-8') as f:
-                            f.write(corrected_code)
-                        
-                        # Update code variable for next iteration
-                        code = corrected_code
-                        continue
-                    else:
-                        print(f" AI correction failed or provided same code, trying standard fixes...")
-                        
-                except Exception as ai_error:
-                    print(f" AI correction failed: {ai_error}")
-                
-                # Fallback to standard syntax error fixes
-                print(f" Trying standard syntax error fixes...")
-                try:
-                    fixed_code = fix_common_syntax_errors(code)
-                    if fixed_code != code:
-                        with open(temp_path, 'w', encoding='utf-8') as f:
-                            f.write(fixed_code)
-                        code = fixed_code
-                        continue
-                except:
-                    pass
-            else:
-                print(f" All retry attempts failed for matplotlib diagram generation")
-                traceback.print_exc()
-                # Clean up temp file on final failure
-                if os.path.exists(temp_path):
-                    os.remove(temp_path)
-                return None
+    finally:
+        try:
+            import matplotlib.pyplot as plt
+            plt.close('all')
+        except Exception:
+            pass
 
 def fix_common_syntax_errors(code: str) -> str:
     """Fix common syntax errors in matplotlib code"""
