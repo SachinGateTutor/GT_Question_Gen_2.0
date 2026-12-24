@@ -388,6 +388,24 @@ def admin_required(f):
     return decorated
 
 
+def _payload_flag(data: dict, *keys) -> bool:
+    """Return True if any named request flag is present and truthy."""
+    if not isinstance(data, dict):
+        return False
+    value = False
+    found = False
+    for key in keys:
+        if key not in data or data.get(key) is None:
+            continue
+        found = True
+        raw = data.get(key)
+        if isinstance(raw, str):
+            value = value or raw.strip().lower() in ('1', 'true', 'yes', 'on')
+        else:
+            value = value or bool(raw)
+    return value if found else False
+
+
 def get_request_flag_and_group(data: dict) -> Tuple[bool, Optional[int]]:
     """
     Normalize aptitude/group fields from request payload.
@@ -2695,8 +2713,46 @@ def generate_single_question_endpoint():
         is_aptitude, group_id = get_request_flag_and_group(data)
         # Fix: Use the correct field name from frontend / .NET
         include_diagram = bool(data.get('requires_diagram', False) or data.get('include_diagram', False))
-        requires_option_diagrams = bool(data.get('requires_option_diagrams', False))
-        is_programming_question = bool(data.get('is_programming_question', False))
+        requires_option_diagrams = _payload_flag(
+            data,
+            'requires_option_diagrams',
+            'include_option_diagrams',
+            'requiresOptionDiagrams',
+            'includeOptionDiagrams',
+        )
+        is_programming_question = _payload_flag(
+            data,
+            'is_programming_question',
+            'isProgrammingQuestion',
+            'include_programming_question',
+            'includeProgrammingQuestion',
+        )
+        incoming_flag_keys = [
+            key for key in (
+                'requires_diagram',
+                'include_diagram',
+                'requires_option_diagrams',
+                'include_option_diagrams',
+                'requiresOptionDiagrams',
+                'includeOptionDiagrams',
+                'is_programming_question',
+                'isProgrammingQuestion',
+                'include_programming_question',
+                'includeProgrammingQuestion',
+            )
+            if key in data
+        ]
+        incoming_flag_values = {key: data.get(key) for key in incoming_flag_keys}
+        safe_print(
+            " Debug: generate-question flag keys "
+            f"{incoming_flag_values}"
+        )
+        safe_print(
+            " Debug: generate-question flags "
+            f"requires_diagram={include_diagram}, "
+            f"requires_option_diagrams={requires_option_diagrams}, "
+            f"is_programming_question={is_programming_question}"
+        )
         
         # Validate required fields
         if not all([generation_id, subject_id is not None, topic_id is not None]):
@@ -2761,17 +2817,31 @@ def generate_single_question_endpoint():
         topic_summary = extract_topic_summary(topic_result)
 
         stream_name = None
-        if effective_stream_id:
-            stream_result = net_backend_service.get_stream_by_id(effective_stream_id, auth_token=token)
-            if stream_result.get('success') and stream_result.get('stream_name'):
-                stream_name = stream_result['stream_name']
-                safe_print(f" Retrieved stream name: {stream_name} for stream_id: {effective_stream_id}")
+        if not effective_stream_id:
+            return jsonify({
+                "success": False,
+                "error_message": "Failed to retrieve stream for question generation. Cannot proceed without a backend stream.",
+                "data": None
+            }), 400
+        stream_result = net_backend_service.get_stream_by_id(effective_stream_id, auth_token=token)
+        if stream_result.get('success') and stream_result.get('stream_name'):
+            stream_name = stream_result['stream_name']
+            safe_print(f" Retrieved stream name: {stream_name} for stream_id: {effective_stream_id}")
+        else:
+            error_msg = stream_result.get('error', 'Unknown error')
+            safe_print(f" ERROR: Could not retrieve stream name for stream_id: {effective_stream_id}. Error: {error_msg}")
+            return jsonify({
+                "success": False,
+                "error_message": f"Failed to retrieve stream name for stream_id {effective_stream_id}. Cannot proceed with question generation.",
+                "data": None
+            }), 400
         
         # Map to our AI service format
         ai_request_data = {
             'subject_id': subject_id,
             'topic_id': topic_id,
             'stream_id': effective_stream_id,
+            'stream': stream_name,
             'subject': subject_name,  # Pass subject name to AI (required to avoid defaulting to 'Programming')
             'topic': topic_name,       # Pass topic name to AI (required to avoid defaulting to 'Programming')
             'question_type_id': question_type_id,
@@ -2787,10 +2857,13 @@ def generate_single_question_endpoint():
             'group_id': group_id,
             'auth_token': token
         }
-        if stream_name:
-            ai_request_data['stream'] = stream_name
         if topic_summary:
             ai_request_data['topic_summary'] = topic_summary
+        safe_print(
+            " Debug: generate-question backend context "
+            f"stream={stream_name}, subject={subject_name}, topic={topic_name}, "
+            f"topic_summary={'yes' if topic_summary else 'no'}"
+        )
         
         # Generate question using existing AI logic
         from services.openai_service import generate_mcq_and_diagram
@@ -2801,6 +2874,20 @@ def generate_single_question_endpoint():
             return jsonify({
                 "success": False,
                 "error_message": error_msg,
+                "data": None
+            }), 500
+
+        programming_applied = bool(ai_result.get('programming_question_applied'))
+        if is_programming_question:
+            safe_print(
+                " Debug: programming eligibility "
+                f"requested=True, applied={programming_applied}"
+            )
+        if programming_applied and '```' not in (ai_result.get('question_text') or ''):
+            safe_print(" Debug: Programming question rejected because the stored text has no fenced snippet")
+            return jsonify({
+                "success": False,
+                "error_message": "Programming question is missing a code snippet",
                 "data": None
             }), 500
         
@@ -2825,6 +2912,48 @@ def generate_single_question_endpoint():
                 safe_print(f"Diagram generation failed: {e}")
                 diagram_code = None
                 diagram_image_url = None
+
+        if include_diagram and requires_option_diagrams and not programming_applied and not diagram_image_url:
+            safe_print(" Debug: Combined diagram question rejected because the question image is missing")
+            return jsonify({
+                "success": False,
+                "error_message": "Combined diagram question is missing the question image",
+                "data": None
+            }), 500
+
+        option_images = []
+        if requires_option_diagrams and not programming_applied:
+            option_images = []
+            option_codes = ai_result.get('option_diagram_codes') or {}
+            library_used = ai_result.get('library_used', 'schemdraw')
+            try:
+                from services.diagram_service_new import render_diagram
+                for option in ['A', 'B', 'C', 'D']:
+                    option_code = option_codes.get(option)
+                    option_image_url = None
+                    if option_code:
+                        option_image_filename = render_diagram(
+                            option_code,
+                            library_used,
+                            app.config['UPLOAD_FOLDER']
+                        )
+                        if option_image_filename:
+                            option_image_url = f"/static/images/{option_image_filename}"
+                            safe_print(f"[OK] Option {option} diagram generated: {option_image_filename}")
+                        else:
+                            safe_print(f"[ERROR] Option {option} diagram generation failed")
+                    option_images.append(option_image_url)
+            except Exception as e:
+                safe_print(f"Option diagram generation failed: {e}")
+                option_images = [None, None, None, None]
+
+            if len(option_images) != 4 or any(not image_url for image_url in option_images):
+                safe_print(" Debug: Option diagram question rejected because one or more option images are missing")
+                return jsonify({
+                    "success": False,
+                    "error_message": "Option diagram question is missing one or more option images",
+                    "data": None
+                }), 500
         
         # Prepare response data in .NET expected format
         response_data = {
@@ -2834,6 +2963,7 @@ def generate_single_question_endpoint():
             "explanation": ai_result.get('explanation', ''),
             "diagram_code": diagram_code,
             "diagram_image_url": diagram_image_url,  # Add diagram image URL
+            "option_images": option_images,
             "subject_id": subject_id,
             "topic_id": topic_id,
             "section_id": section_id,  # Add section_id

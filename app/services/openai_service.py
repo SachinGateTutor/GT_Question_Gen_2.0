@@ -221,7 +221,7 @@ def select_optimal_model(task_type, complexity_factors):
     
     return selected_model, reason
 
-def determine_best_library(subject, topic, requires_diagram):
+def determine_best_library(subject, topic, requires_diagram, stream=None):
     """Stage 1: Determine the best library for the given subject/topic"""
     if not requires_diagram:
         return None, None
@@ -235,9 +235,10 @@ def determine_best_library(subject, topic, requires_diagram):
         'requires_diagram': requires_diagram
     }
     selected_model, model_reason = select_optimal_model('library_selection', complexity_factors)
+    stream_label = (stream or '').strip() or 'the selected stream'
     
     library_prompt = f"""
-For the subject '{subject}' and topic '{topic}', determine the best Python library to generate a relevant diagram.
+For the stream '{stream_label}', subject '{subject}' and topic '{topic}', determine the best Python library to generate a relevant diagram.
 
 Available libraries and their strengths:
 1. **schemdraw** - Electronic circuits, analog/op-amp/RLC/BJT/MOSFET/diode/rectifier schematics, logic gates
@@ -342,12 +343,8 @@ def generate_mcq_and_diagram(data):
                     if stream_result.get('success') and stream_result.get('stream_name'):
                         stream = stream_result['stream_name']
                         safe_print(f" Debug: Retrieved stream from .NET backend: {stream} for stream_id: {stream_id}")
-                    else:
-                        stream = f'Stream {stream_id}'
                 except Exception as e:
-                    stream = f'Stream {stream_id}'
-            else:
-                stream = 'CS'  # fallback if no stream_id
+                    safe_print(f" Debug: Stream lookup failed: {e}")
         
         # If subject is not provided, try to get it from subject_id
         if not subject:
@@ -358,14 +355,10 @@ def generate_mcq_and_diagram(data):
                     subject = get_subject_name_by_id(subject_id)
                     if subject:
                         safe_print(f" Debug: Retrieved subject from DB: {subject} for subject_id: {subject_id}")
-                    else:
-                        subject = 'Computer Science'  # fallback
                 except Exception as e:
-                    subject = 'Computer Science'  # fallback
-            else:
-                subject = 'Computer Science'  # fallback if no subject_id
+                    safe_print(f" Debug: Subject lookup failed: {e}")
         
-        topic = data.get('topic', 'Programming')
+        topic = data.get('topic')
         question_type = data.get('question_type', 'MCQ')
         requires_diagram = data.get('requires_diagram', False)
         requires_option_diagrams = data.get('requires_option_diagrams', False)
@@ -373,17 +366,33 @@ def generate_mcq_and_diagram(data):
         custom_prompt = data.get('custom_prompt', '')
         
         # Force all values to be string to prevent type errors (e.g. if they are integer IDs due to DB fallback)
-        stream = str(stream or 'CS')
-        subject = str(subject or 'Computer Science')
-        topic = str(topic or 'Programming')
+        stream = str(stream or '').strip()
+        subject = str(subject or '').strip()
+        topic = str(topic or '').strip()
         custom_prompt = str(custom_prompt or '')
+        if not stream or not subject or not topic:
+            return {
+                'error': 'Question generation requires backend stream, subject, and topic names'
+            }
 
         safe_print(f" Debug: Parsed values - stream: {stream}, subject: {subject}, topic: {topic}")
         safe_print(f" Debug: question_type: {question_type}, requires_diagram: {requires_diagram}, requires_option_diagrams: {requires_option_diagrams}")
+
+        topic_summary = data.get('topic_summary')
+        programming_question_applied = False
+        if is_programming_question:
+            programming_question_applied = decide_programming_snippet_eligibility(
+                stream, subject, topic, topic_summary=topic_summary, custom_prompt=custom_prompt
+            )
+            safe_print(
+                " Debug: programming eligibility "
+                f"requested=True, applied={programming_question_applied}, "
+                f"stream={stream}, subject={subject}, topic={topic}"
+            )
         
         # Determine the best library for diagram generation (main or option diagrams)
         library_name, library_reason = determine_best_library(
-            subject, topic, requires_diagram or requires_option_diagrams
+            subject, topic, requires_diagram or requires_option_diagrams, stream=stream
         )
         
         # Generate the question with retry mechanism for syntax errors
@@ -407,18 +416,18 @@ def generate_mcq_and_diagram(data):
 
                 topic_summary = data.get('topic_summary')
 
-                if is_programming_question:
+                if programming_question_applied:
                     prompt = generate_programming_question_prompt(
                         topic, question_type, custom_prompt,
                         difficulty_level=difficulty_level, bloom_level=bloom_level,
-                        topic_summary=topic_summary
+                        topic_summary=topic_summary, subject=subject, stream=stream
                     )
                 elif requires_diagram or requires_option_diagrams:
                     prompt = generate_diagram_question_prompt(
                         topic, subject, stream, question_type, requires_option_diagrams,
                         library_name, custom_prompt,
                         difficulty_level=difficulty_level, bloom_level=bloom_level,
-                        topic_summary=topic_summary
+                        topic_summary=topic_summary, requires_diagram=requires_diagram
                     )
                 else:
                     prompt = generate_regular_question_prompt(
@@ -433,7 +442,7 @@ def generate_mcq_and_diagram(data):
                     'topic': topic,
                     'requires_diagram': requires_diagram,
                     'requires_option_diagrams': requires_option_diagrams,
-                    'is_programming_question': is_programming_question,
+                    'is_programming_question': programming_question_applied,
                     'bloom_level_id': data.get('bloom_level_id', 3),
                     'difficulty_level_id': data.get('difficulty_level_id'),
                     'difficulty_level': difficulty_level,
@@ -450,7 +459,11 @@ def generate_mcq_and_diagram(data):
                     model=selected_model,
                     messages=[{"role": "user", "content": prompt}],
                     temperature=0.3,
-                    max_completion_tokens=2000,
+                    max_completion_tokens=(
+                        5000 if requires_diagram and requires_option_diagrams and not programming_question_applied
+                        else 4000 if requires_option_diagrams and not programming_question_applied
+                        else 2000
+                    ),
                     reasoning_effort="none"
                 )
                 
@@ -486,7 +499,10 @@ def generate_mcq_and_diagram(data):
                     )
                 
                 # Parse the response
-                parsed_result = parse_openai_response(response_text)
+                parsed_result = parse_openai_response(
+                    response_text,
+                    is_programming_question=bool(programming_question_applied),
+                )
                 
                 # Force correct library detection for option diagrams
                 if requires_option_diagrams:
@@ -504,33 +520,6 @@ def generate_mcq_and_diagram(data):
                         parsed_result['library_used'] = 'graphviz'
                         safe_print(" Debug: Forced library to graphviz based on main diagram code")
                     
-                    # Handle missing options with fallback generation
-                    import time
-                    missing_options = []
-                    for option in ['A', 'B', 'C', 'D']:
-                        if option not in option_codes or not option_codes[option]:
-                            missing_options.append(option)
-                    
-                    if missing_options:
-                        safe_print(f" Debug: Missing options: {missing_options} - generating fallbacks")
-                        
-                        # Generate fallback code for missing options
-                        for option in missing_options:
-                            fallback_code = f"""import graphviz
-import time
-import uuid
-dot = graphviz.Digraph()
-dot.node('A', 'Option {option}', shape='box', style='filled', fillcolor='lightblue')
-dot.node('B', 'Data {option}', shape='ellipse', style='filled', fillcolor='lightgreen')
-dot.edge('A', 'B', label='relation')
-unique_filename = f"graphviz_fallback_{option}_{{int(time.time())}}"
-dot.render(unique_filename, format='png', cleanup=True)"""
-                            option_codes[option] = fallback_code.strip()
-                            safe_print(f" Debug: Generated fallback code for Option {option}")
-                        
-                        # Update the parsed result
-                        parsed_result['option_diagram_codes'] = option_codes
-                
                 # Enhanced debugging for option diagrams
                 if requires_option_diagrams:
                     safe_print(f" Debug: Option diagrams requested - checking AI response...")
@@ -625,6 +614,20 @@ Generate ONLY the corrected diagram code without any explanation:
                                 safe_print(f" Debug: Syntax error in option {option} diagram code: {syntax_error}")
                                 # Set the problematic option code to None
                                 parsed_result['option_diagram_codes'][option] = None
+
+                if requires_diagram and not programming_question_applied and not parsed_result.get('diagram_code'):
+                    raise ValueError("Question diagram code missing")
+
+                if requires_option_diagrams and not programming_question_applied:
+                    option_codes = parsed_result.get('option_diagram_codes') or {}
+                    missing_options = [
+                        option for option in ['A', 'B', 'C', 'D']
+                        if not option_codes.get(option)
+                    ]
+                    if missing_options:
+                        raise ValueError(
+                            f"Option diagrams missing for: {', '.join(missing_options)}"
+                        )
                 
                 # Remove A-heavy bias: shuffle options and remap correct letter + option diagram keys
                 parsed_result = apply_mcq_option_shuffle(parsed_result)
@@ -645,6 +648,7 @@ Generate ONLY the corrected diagram code without any explanation:
                     parsed_result['detected_bloom_level_id'] = detected_bloom_level
                     safe_print(f" Debug: Auto-detected Bloom level: {detected_bloom_level}")
                 
+                parsed_result['programming_question_applied'] = bool(programming_question_applied)
                 return parsed_result
                 
             except Exception as e:
@@ -811,9 +815,9 @@ import uuid
 from io import BytesIO
 
 # CRITICAL: Generate ONLY Graphviz diagram code, NOT Python class code
-# Create RICH, HIERARCHICAL graphviz diagram with diverse elements
+# Create a compact Graphviz diagram with short labels
 dot = graphviz.Digraph()
-# Add diverse nodes and edges with different shapes, colors, and styles
+# Use 4 to 7 nodes. Prefer box/ellipse for longer labels. Keep the layout compact.
 # Create an illustrative diagram showing clear flow and relationships
 # Example: dot.node('A', 'Start', shape='ellipse', fillcolor='lightgreen', style='filled')
 # Example: dot.edge('A', 'B', label='to decision', color='red', style='dashed')
@@ -935,17 +939,12 @@ def get_library_rules(library_name):
 4. Make networks show clear relationships and hierarchy
 5. IMPORTANT: Use proper color names and ensure colors are applied correctly""",
         
-        'graphviz': """1. Create rich, hierarchical diagrams:
-   - Use different node shapes: 'box', 'circle', 'ellipse', 'diamond', 'triangle', 'hexagon', 'octagon'
+        'graphviz': """1. Create a compact, readable diagram for a question card:
+   - Use 4 to 7 nodes with short labels
+   - Prefer box or ellipse for longer labels; do not put long labels in circle or triangle
    - Add colors: node [color='red', fillcolor='lightblue', style='filled']
-   - Use different edge styles: 'solid', 'dashed', 'dotted', 'bold'
-   - Add edge colors: edge [color='red', penwidth=2]
-   - Use different arrowheads: 'normal', 'vee', 'box', 'diamond', 'dot'
-   - Add node labels with rich text: 'Node\\nSubtitle'
-   - Use different graph directions: 'TB', 'LR', 'BT', 'RL'
-   - Add subgraphs for grouping: subgraph cluster_0 { ... }
-   - Use different font sizes and styles
-   - Add tooltips and URLs for interactive elements
+   - Use rankdir='TB' for a short flow, or rankdir='LR' only when the result stays narrow
+   - Keep spacing compact so the figure is not overly tall or wide
 2. CRITICAL: For edges, use dot.edge('A', 'B', style='dashed', color='red') NOT dot.edges()
 3. CRITICAL: dot.edges() only accepts a list of tuples like [('A', 'B'), ('B', 'C')] - no style/color parameters
 4. Use unique filenames: unique_filename = f"graphviz_{uuid.uuid4().hex[:8]}_{int(time.time())}"; dot.render(unique_filename, format='png', cleanup=True)
@@ -1039,10 +1038,133 @@ def _topic_scope_block(topic_summary=None):
         f"\nTOPIC SCOPE (use this as the source of truth for what this topic covers):\n"
         f"{summary}\n\n"
         f"Stay inside this scope. Do not introduce concepts that the summary does not cover.\n"
+        f"Choose which covered concept to ask about.\n"
     )
 
 
-def generate_programming_question_prompt(topic, question_type, custom_prompt, difficulty_level=None, bloom_level=None, topic_summary=None):
+def _backend_selection_block(stream, subject, topic):
+    """Require every live question to stay inside the GATEtutor stream, subject, and topic."""
+    return (
+        f"Use only this backend selection as the source of truth:\n"
+        f"Stream: {stream}\n"
+        f"Subject: {subject}\n"
+        f"Topic: {topic}\n"
+        f"Stay specific to this stream, subject, and topic. Do not switch to a different subject or topic.\n"
+    )
+
+
+def _optional_detail_block(topic_summary=None, custom_prompt=None):
+    """Optional backend summary and faculty custom prompt used as extra generation scope."""
+    parts = [_topic_scope_block(topic_summary)]
+    custom = str(custom_prompt or '').strip()
+    if custom:
+        parts.append(
+            "\nFACULTY DETAIL (optional extra scope from the generator):\n"
+            f"{custom}\n\n"
+            "Stay inside this extra detail. Choose a concept covered by it.\n"
+        )
+    return ''.join(part for part in parts if part)
+
+
+def decide_programming_snippet_eligibility(stream, subject, topic, topic_summary=None, custom_prompt=None):
+    """Return True only when a code-snippet question belongs to this backend selection."""
+    language = _programming_language_for_backend(subject, topic)
+    detail = ' '.join(
+        part for part in (str(topic_summary or '').strip(), str(custom_prompt or '').strip()) if part
+    )
+    prompt = f"""
+Decide whether a programming question with a code snippet belongs to this backend selection.
+Stream: {stream}
+Subject: {subject}
+Topic: {topic}
+Optional detail: {detail or 'None'}
+
+A snippet question belongs only when the subject or topic is about programming, coding, a programming language, algorithms implemented in code, or software development that is assessed with code.
+A snippet question does not belong for non-programming subjects such as networks theory without coding, thermodynamics, circuits without code, aptitude, or management, unless the backend topic itself is programming.
+
+Respond with ONLY:
+Programming: yes
+or
+Programming: no
+"""
+    try:
+        client = get_openai_client()
+        selected_model, _model_reason = select_optimal_model(
+            'library_selection',
+            {'subject': subject, 'topic': topic, 'requires_diagram': False},
+        )
+        response = client.chat.completions.create(
+            model=selected_model,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0,
+            max_completion_tokens=20,
+            reasoning_effort="none",
+        )
+        content = (response.choices[0].message.content or '').strip().lower()
+        if 'programming: yes' in content or content.endswith('yes'):
+            safe_print(" Debug: AI programming eligibility decision: yes")
+            return True
+        if 'programming: no' in content or content.endswith('no'):
+            safe_print(" Debug: AI programming eligibility decision: no")
+            return False
+    except Exception as e:
+        safe_print(f" Debug: Programming eligibility check failed: {e}")
+    fallback = bool(language)
+    safe_print(f" Debug: Programming eligibility fallback from backend names: {fallback}")
+    return fallback
+
+
+def _name_is_c_language(name):
+    """True when a backend subject or topic name identifies the C language."""
+    text = (name or '').strip().lower()
+    if not text or 'c++' in text or 'c#' in text:
+        return False
+    if text in {'c', 'c programming', 'programming in c'}:
+        return True
+    if 'c programming' in text or 'programming in c' in text or text.endswith(' in c'):
+        return True
+    return bool(re.search(r'(^|[^a-z0-9+#])c([^a-z0-9+#]|$)', text))
+
+
+def _programming_language_from_name(name):
+    """Return the programming language named by one backend subject or topic."""
+    text = (name or '').strip().lower()
+    if not text:
+        return None
+    if 'javascript' in text or re.search(r'\bjs\b', text):
+        return 'JavaScript'
+    if 'java' in text:
+        return 'Java'
+    if 'c++' in text:
+        return 'C++'
+    if 'c#' in text:
+        return 'C#'
+    if 'python' in text:
+        return 'Python'
+    if 'sql' in text or 'database' in text:
+        return 'SQL'
+    if _name_is_c_language(text):
+        return 'C'
+    if 'html' in text or re.search(r'\bweb\b', text):
+        return 'HTML/CSS'
+    if 'algorithm' in text or 'data structure' in text:
+        return 'Pseudocode'
+    if 'design pattern' in text:
+        return 'Java'
+    return None
+
+
+def _programming_language_for_backend(subject, topic):
+    """Prefer the language named by the backend subject, then the topic."""
+    return _programming_language_from_name(subject) or _programming_language_from_name(topic)
+
+
+def _is_c_programming_topic(topic):
+    """True for C topics such as 'C', 'C Programming', or 'Programming in C'."""
+    return _programming_language_from_name(topic) == 'C'
+
+
+def generate_programming_question_prompt(topic, question_type, custom_prompt, difficulty_level=None, bloom_level=None, topic_summary=None, subject=None, stream=None):
     """Generate a prompt for programming questions with code snippets"""
     
     import random
@@ -1108,135 +1230,34 @@ def generate_programming_question_prompt(topic, question_type, custom_prompt, di
     
     selected_question_type = rng.choice(programming_question_types)
     
-    # Enhanced programming languages and topics for maximum diversity
-    if 'java' in topic.lower():
-        language = 'Java'
-        code_example = '''
-public class Main {
-    public static void main(String[] args) {
-        int x = 5;
-        System.out.println(x++);
-        System.out.println(x);
-    }
-}'''
-    elif 'c++' in topic.lower():
-        language = 'C++'
-        code_example = '''
-#include <iostream>
-using namespace std;
-int main() {
-    int i;
-    for (i = 0; i < 5; i++);
-    {
-        cout << i;
-    }
-    return 0;
-}'''
-    elif 'python' in topic.lower():
-        language = 'Python'
-        code_example = '''
-def func(x):
-    if x <= 1:
-        return 1
-    return x * func(x-1)
-
-print(func(5))'''
-    elif 'javascript' in topic.lower() or 'js' in topic.lower():
-        language = 'JavaScript'
-        code_example = '''
-function factorial(n) {
-    if (n <= 1) return 1;
-    return n * factorial(n - 1);
-}
-console.log(factorial(5));'''
-    elif 'c#' in topic.lower():
-        language = 'C#'
-        code_example = '''
-using System;
-class Program {
-    static void Main() {
-        int x = 5;
-        Console.WriteLine(x++);
-        Console.WriteLine(x);
-    }
-}'''
-    elif 'sql' in topic.lower() or 'database' in topic.lower():
-        language = 'SQL'
-        code_example = '''
-SELECT employee_id, salary,
-       RANK() OVER (ORDER BY salary DESC) as rank
-FROM employees
-WHERE department = 'IT';'''
-    elif 'algorithm' in topic.lower() or 'data structure' in topic.lower():
-        language = 'Pseudocode'
-        code_example = '''
-function binarySearch(arr, target):
-    left = 0
-    right = arr.length - 1
-    while left <= right:
-        mid = (left + right) / 2
-        if arr[mid] == target:
-            return mid
-        else if arr[mid] < target:
-            left = mid + 1
-        else:
-            right = mid - 1
-    return -1'''
-    elif 'design pattern' in topic.lower():
-        language = 'Java'
-        code_example = '''
-public class Singleton {
-    private static Singleton instance;
-    private Singleton() {}
-    
-    public static Singleton getInstance() {
-        if (instance == null) {
-            instance = new Singleton();
-        }
-        return instance;
-    }
-}'''
-    elif 'web' in topic.lower() or 'html' in topic.lower():
-        language = 'HTML/CSS'
-        code_example = '''
-<!DOCTYPE html>
-<html>
-<head>
-    <style>
-        .container { display: flex; }
-        .item { flex: 1; }
-    </style>
-</head>
-<body>
-    <div class="container">
-        <div class="item">Item 1</div>
-        <div class="item">Item 2</div>
-    </div>
-</body>
-</html>'''
+    subject_label = (subject or '').strip() or 'the selected subject'
+    topic_label = (topic or '').strip() or 'the selected topic'
+    stream_label = (stream or '').strip() or 'Not specified'
+    language = _programming_language_for_backend(subject, topic)
+    if language:
+        language_instruction = (
+            f"The question MUST include a code snippet in {language} and ask about its output, behavior, or analysis."
+        )
+        fence_language = language.lower()
     else:
-        language = 'Programming'
-        code_example = '''
-int main() {
-    int arr[] = {1, 2, 3, 4, 5};
-    int sum = 0;
-    for(int i = 0; i < 5; i++) {
-        sum += arr[i];
-    }
-    cout << sum;
-    return 0;
-}'''
-    
+        language_instruction = (
+            f"The question MUST include a code snippet in the programming language required by "
+            f"subject '{subject_label}' and topic '{topic_label}', and ask about its output, behavior, or analysis."
+        )
+        fence_language = 'text'
+
     prompt = f"""
-Generate a {question_type} question for the topic '{topic}' focusing on programming concepts.
-{_topic_scope_block(topic_summary)}
-The question MUST include a code snippet in {language} and ask about its output, behavior, or analysis.{_prompt_level_block(difficulty_level, bloom_level)}
+Generate a {question_type} question using only this backend selection:
+{_backend_selection_block(stream_label, subject_label, topic_label)}
+{_optional_detail_block(topic_summary, custom_prompt)}
+Stay specific to this subject and topic. The question stem, code snippet, options, and explanation must belong to '{topic_label}' in '{subject_label}'.
+{language_instruction}{_prompt_level_block(difficulty_level, bloom_level)}
 
 IMPORTANT REQUIREMENTS FOR PROGRAMMING QUESTIONS:
 1. Use this specific question format: "{selected_question_type}"
-2. Include a realistic code snippet that demonstrates the concept
+2. Include a realistic code snippet that demonstrates the selected topic
 3. Make sure the code has a clear, predictable output or behavior
-4. Include common programming concepts like loops, conditionals, functions, data structures
+4. Keep the concept inside the selected subject and topic
 5. Ensure the question tests understanding, not just memorization
 6. Use variation {timestamp_variation} to ensure uniqueness
 
@@ -1244,7 +1265,7 @@ Format your response exactly as follows:
 
 Question: <question text>
 Code:
-```{language.lower()}
+```{fence_language}
 <realistic code snippet>
 ```
 A. <option A with specific output or explanation>
@@ -1383,7 +1404,7 @@ def get_topic_specific_diagram_guidance(topic: str, subject: str) -> str:
 - Use colour purposefully: highlight the key element the question asks about"""
 
 
-def generate_diagram_question_prompt(topic, subject, stream, question_type, requires_option_diagrams, library_name, custom_prompt, difficulty_level=None, bloom_level=None, topic_summary=None):
+def generate_diagram_question_prompt(topic, subject, stream, question_type, requires_option_diagrams, library_name, custom_prompt, difficulty_level=None, bloom_level=None, topic_summary=None, requires_diagram=False):
     """Generate a prompt for diagram-based questions with enhanced visual diversity"""
     
     import random
@@ -1394,16 +1415,36 @@ def generate_diagram_question_prompt(topic, subject, stream, question_type, requ
     timestamp_variation = int(time.time() * 1000) % 1000
     
     option_diagram_instructions = ""
+    combined_diagrams = bool(requires_diagram and requires_option_diagrams)
     if requires_option_diagrams:
+        main_diagram_rule = (
+            "ALSO generate ONE shared main question diagram in a PythonCode section. "
+            "The main diagram is the problem figure. The four option diagrams are the answer figures. "
+            "Do not copy an option diagram as the main diagram."
+            if combined_diagrams else
+            "DO NOT include a main PythonCode section - ONLY the four OptionCode sections above."
+        )
+        python_code_format = (
+            """
+PythonCode:
+```python
+[Complete working code for the shared question diagram]
+```
+"""
+            if combined_diagrams else ""
+        )
         option_diagram_instructions = f"""
 
  CRITICAL REQUIREMENT: OPTION DIAGRAMS MANDATORY 
 
-You MUST generate 4 separate RICH, DIVERSE diagrams for options A, B, C, and D.
+You MUST generate 4 separate compact, DIVERSE diagrams for options A, B, C, and D.
 Each option should have its own unique, illustrative diagram that clearly represents the concept described in that option.
+Keep each option diagram compact: short labels, a small number of nodes, and no oversized canvas.
+Each diagram must stay specific to this subject and topic, not a generic tree or flowchart.
+{main_diagram_rule}
 
 FORMAT REQUIREMENT: Your response MUST include ALL of these exact sections (NO EXCEPTIONS):
-
+{python_code_format}
 OptionACode:
 ```python
 [Complete working code for option A diagram]
@@ -1430,8 +1471,7 @@ VALIDATION CHECKLIST - Before responding, verify:
  OptionCCode section exists with working code
  OptionDCode section exists with working code
  All 4 sections have unique, different diagrams
-
-DO NOT include a main PythonCode section - ONLY the four OptionCode sections above.
+{(' PythonCode section exists with working code for the shared question diagram' if combined_diagrams else '')}
 
 LIBRARY SPECIFICATION: You must specify "Library: {library_name}" in your response.
 DO NOT use "Library: None" - always specify the actual library being used.
@@ -1642,8 +1682,11 @@ CRITICAL CODE STRUCTURE FOR GRAPHVIZ:
 - CRITICAL: Generate ONLY Graphviz diagram code, NOT Python class definitions
 - CRITICAL: DO NOT include Python class definitions, methods, or print statements
 - CRITICAL: Generate ONLY dot.node() and dot.edge() calls
-- Add at least 4 nodes with different shapes: 'box', 'circle', 'ellipse', 'diamond', 'triangle', 'hexagon', 'octagon'
-- Add at least 4 edges with different visual styles using the 'style' attribute: 'solid', 'dashed', 'dotted', 'bold'
+- Use 4 to 7 nodes with short labels
+- Prefer shape='box' or shape='ellipse' when a label has more than a few words
+- Do not put long labels in shape='circle' or shape='triangle'
+- Use a compact layout: rankdir='TB' for a short flow, or rankdir='LR' only when the result stays narrow
+- Keep nodesep and ranksep modest so the figure fits a question card
 - Use different colors for nodes and edges
 - CRITICAL LABEL RULE: Edge 'label' must describe the RELATIONSHIP or MEANING (e.g., "sends data", "inherits", "10 Mbps"), NOT the line style.
   WRONG: dot.edge('A', 'B', label='dashed')   # BAD - label copies the style name
@@ -1726,10 +1769,21 @@ CRITICAL CODE STRUCTURE FOR TURTLE:
     topic_diagram_guidance = get_topic_specific_diagram_guidance(topic, subject)
 
     # Conditional diagram instructions based on requirements
-    if requires_option_diagrams:
+    if combined_diagrams:
+        diagram_instruction = f"""
+CRITICAL: Include ONE shared question diagram AND four unique option diagrams using the {library_name} library.
+The question diagram is the shared problem figure. Each option (A, B, C, D) MUST have its own unique answer diagram.
+Keep every diagram compact and readable on a question card, using the same size limits as a question diagram.
+Every diagram must be specific to the topic '{topic}' in the subject '{subject}' ({stream} stream).
+Replace sample labels with real values and concepts from that subject and topic. Do not reuse generic labels such as Root, Left Child, Start, Process, Option A, or Option B.
+Library: {library_name}"""
+    elif requires_option_diagrams:
         diagram_instruction = f"""
 CRITICAL: Each option (A, B, C, D) MUST have its own unique diagram using the {library_name} library.
 DO NOT create a single main diagram - create FOUR separate diagrams, one for each option.
+Keep each option diagram compact and readable on a question card, using the same size limits as a question diagram.
+Every option diagram must be specific to the topic '{topic}' in the subject '{subject}' ({stream} stream).
+Replace sample labels with real values and concepts from that subject and topic. Do not reuse generic labels such as Root, Left Child, Start, Process, Option A, or Option B.
 Library: {library_name}"""
     else:
         if library_name == 'schemdraw':
@@ -1738,8 +1792,9 @@ Library: {library_name}"""
             diagram_instruction = f"The question MUST include a relevant RICH, ILLUSTRATIVE diagram using the {library_name} library."
     
     prompt = f"""
-Generate a {question_type} question for the topic '{topic}' in the subject '{subject}' ({stream} stream).
-{_topic_scope_block(topic_summary)}{_prompt_level_block(difficulty_level, bloom_level)}
+Generate a {question_type} question for this backend selection.
+{_backend_selection_block(stream, subject, topic)}
+{_optional_detail_block(topic_summary, custom_prompt)}{_prompt_level_block(difficulty_level, bloom_level)}
 {diagram_instruction}
 {option_diagram_instructions}
 
@@ -1747,24 +1802,21 @@ Generate a {question_type} question for the topic '{topic}' in the subject '{sub
 
 CRITICAL DIVERSITY REQUIREMENTS:
 1. **Use this specific template**: "{selected_template}"
-2. **Topic Specificity**: Focus on specific aspects of {topic} - NOT generic algorithm questions
+2. **Topic Specificity**: Focus on specific aspects of {topic} in {subject} for the {stream} stream
 3. **Real-world Context**: Include practical scenarios, industry applications, or specific use cases
 4. **Difficulty Variation**: Make questions challenging but appropriate for {stream} level
 5. **Concept Depth**: Ask about specific properties, trade-offs, or implementation details
 6. **Option Diversity**: Each option should represent a genuinely different concept or approach
-7. **Mathematical Rigor**: Include specific calculations, complexity analysis, or mathematical proofs where relevant
+7. **Mathematical Rigor**: Include specific calculations or mathematical work only when this subject and topic require it
 
 SPECIFIC TOPIC FOCUS AREAS:
-- **Data Structures**: Ask about specific operations, time complexity, space complexity, implementation details
-- **Algorithms**: Focus on specific steps, optimization techniques, edge cases, or performance characteristics
-- **System Design**: Ask about architecture patterns, scalability considerations, trade-offs
-- **Programming**: Focus on specific language features, design patterns, or debugging scenarios
-- **Mathematics**: Include specific calculations, proofs, or mathematical concepts
+- Use only the focus that belongs to this backend subject and topic
+- Do not turn a non-programming or non-CS subject into an algorithm or data-structure question
+- If this topic is programming, data structures, algorithms, mathematics, or system design, ask about the matching details of that topic
 
 AVOID GENERIC QUESTIONS:
-- Don't ask "What is this algorithm?" - ask "What is the time complexity of this specific operation?"
-- Don't ask "Which data structure?" - ask "Which data structure would be most efficient for this specific scenario?"
-- Don't ask "What is the next step?" - ask "What is the optimal next step given these constraints?"
+- Stay inside '{topic}' in '{subject}'
+- Ask about a specific property, condition, result, or trade-off of this topic
 
 {code_requirements}
 
@@ -1783,7 +1835,49 @@ CRITICAL: Each option must be a specific, meaningful answer choice - NOT generic
 CRITICAL: The diagram(s) must be relevant to the question topic.
 """
 
-    if requires_option_diagrams:
+    if combined_diagrams:
+        prompt += f"""
+CRITICAL FORMAT REQUIREMENTS (QUESTION DIAGRAM AND OPTION DIAGRAMS):
+- Include ONE main PythonCode section for the shared question diagram
+- Include OptionACode, OptionBCode, OptionCCode, OptionDCode with working {library_name} code
+- The main diagram and the four option diagrams must be different figures
+- Use standard MCQ format with A, B, C, D options
+
+Format your response exactly as follows:
+
+Question: <specific, detailed question using the template with real-world context>
+A. <specific option with technical details>
+B. <specific option with technical details>
+C. <specific option with technical details>
+D. <specific option with technical details>
+Answer: <correct option letter>
+Explanation: <detailed, step-by-step explanation with LaTeX for math where needed.>
+Library: {library_name}
+PythonCode:
+```python
+{get_library_specific_prompt(library_name)}
+```
+OptionACode:
+```python
+{get_library_specific_prompt(library_name)}
+```
+OptionBCode:
+```python
+{get_library_specific_prompt(library_name)}
+```
+OptionCCode:
+```python
+{get_library_specific_prompt(library_name)}
+```
+OptionDCode:
+```python
+{get_library_specific_prompt(library_name)}
+```
+
+CRITICAL RULES for the PythonCode and each Option*Code block:
+{get_library_rules(library_name)}
+"""
+    elif requires_option_diagrams:
         prompt += f"""
 CRITICAL FORMAT REQUIREMENTS (OPTION DIAGRAMS):
 - DO NOT include a main PythonCode section
@@ -1917,8 +2011,9 @@ def generate_regular_question_prompt(topic, subject, stream, question_type, cust
     variation_instruction = f"Use variation {timestamp_variation} to ensure uniqueness."
     
     prompt = f"""
-Generate a {question_type} question for the topic '{topic}' in the subject '{subject}' ({stream} stream).
-{_topic_scope_block(topic_summary)}{_prompt_level_block(difficulty_level, bloom_level)}
+Generate a {question_type} question for this backend selection.
+{_backend_selection_block(stream, subject, topic)}
+{_optional_detail_block(topic_summary, custom_prompt)}{_prompt_level_block(difficulty_level, bloom_level)}
 IMPORTANT REQUIREMENTS FOR QUESTION DIVERSITY:
 1. Use this specific question format: "{selected_question_type}"
 2. {variation_instruction}
@@ -2296,7 +2391,47 @@ def check_answer_explanation_consistency(correct_answer_letter: str, explanation
     return None
 
 
-def parse_openai_response(response_text):
+def _programming_options_invalid(options):
+    """True when programming options are missing, blank, duplicated, or placeholders."""
+    if not options or len(options) != 4:
+        return True
+    cleaned = [str(option).strip() for option in options]
+    if any(not option for option in cleaned):
+        return True
+    if len(set(cleaned)) != 4:
+        return True
+    return any(re.fullmatch(r'Option [A-D]', option, flags=re.IGNORECASE) for option in cleaned)
+
+
+def _parse_programming_options(lines):
+    """Read A-D options outside fenced code blocks."""
+    import re
+    options_by_letter = {}
+    in_fence = False
+    option_pattern = re.compile(
+        r'^(?:\(?([A-D])\)?[.):]|Option\s+([A-D])\s*[:.)])\s*(.+)$',
+        re.IGNORECASE,
+    )
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if stripped.startswith('```'):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        match = option_pattern.match(stripped)
+        if not match:
+            continue
+        letter = (match.group(1) or match.group(2) or '').upper()
+        text = (match.group(3) or '').strip()
+        if letter in 'ABCD' and letter not in options_by_letter and text:
+            options_by_letter[letter] = text
+        if len(options_by_letter) == 4:
+            break
+    return [options_by_letter[letter] for letter in 'ABCD' if letter in options_by_letter]
+
+
+def parse_openai_response(response_text, is_programming_question=False):
     """Parse the OpenAI response to extract question components"""
     safe_print(" Debug: Parsing OpenAI response...")
     safe_print(f" Debug: Response length: {len(response_text)}")
@@ -2385,41 +2520,52 @@ def parse_openai_response(response_text):
         
         # Determine if code snippet is diagram generation code or question content code
         if code_snippet:
-            # Check if this is diagram generation code or question content code
-            is_diagram_code = is_diagram_generation_code(code_snippet)
-            
-            if is_diagram_code:
-                safe_print(f" Debug: Storing code snippet as diagram code (language: {language})")
-                diagram_code = code_snippet  # Store the raw code without markdown formatting
-                safe_print(f" Debug: Diagram code stored separately: {diagram_code[:100]}...")
-            else:
-                safe_print(f" Debug: Code snippet is question content, appending to question text (language: {language})")
+            # Programming snippets are student code and must stay in the question text.
+            if is_programming_question:
+                safe_print(f" Debug: Programming snippet kept in question text (language: {language})")
                 question_text = f"{question_text}\n\n```{language}\n{code_snippet}\n```"
-                safe_print(f" Debug: Question content code appended to question text")
+            else:
+                # Check if this is diagram generation code or question content code
+                is_diagram_code = is_diagram_generation_code(code_snippet)
+                
+                if is_diagram_code:
+                    safe_print(f" Debug: Storing code snippet as diagram code (language: {language})")
+                    diagram_code = code_snippet  # Store the raw code without markdown formatting
+                    safe_print(f" Debug: Diagram code stored separately: {diagram_code[:100]}...")
+                else:
+                    safe_print(f" Debug: Code snippet is question content, appending to question text (language: {language})")
+                    question_text = f"{question_text}\n\n```{language}\n{code_snippet}\n```"
+                    safe_print(f" Debug: Question content code appended to question text")
         else:
             safe_print(f" Debug: No code snippet found, diagram_code remains None")
         
         # Extract options (only A, B, C, D - limit to 4 options)
-        for line in lines:
-            line = line.strip()
-            if line.startswith(('A.', 'A)')) and len(line) > 2:
-                options.append(line[2:].strip())
-            elif line.startswith(('B.', 'B)')) and len(line) > 2:
-                options.append(line[2:].strip())
-            elif line.startswith(('C.', 'C)')) and len(line) > 2:
-                options.append(line[2:].strip())
-            elif line.startswith(('D.', 'D)')) and len(line) > 2:
-                options.append(line[2:].strip())
-            
-            # Stop parsing options after we have 4 (A, B, C, D)
-            if len(options) >= 4:
-                break
+        if is_programming_question:
+            options = _parse_programming_options(lines)
+        else:
+            for line in lines:
+                line = line.strip()
+                if line.startswith(('A.', 'A)')) and len(line) > 2:
+                    options.append(line[2:].strip())
+                elif line.startswith(('B.', 'B)')) and len(line) > 2:
+                    options.append(line[2:].strip())
+                elif line.startswith(('C.', 'C)')) and len(line) > 2:
+                    options.append(line[2:].strip())
+                elif line.startswith(('D.', 'D)')) and len(line) > 2:
+                    options.append(line[2:].strip())
+                
+                # Stop parsing options after we have 4 (A, B, C, D)
+                if len(options) >= 4:
+                    break
         
         # Ensure we have exactly 4 options (A, B, C, D)
         if len(options) < 4:
-            safe_print(f" Debug: Only {len(options)} options found, adding default options")
-            while len(options) < 4:
-                options.append(f"Option {chr(65 + len(options))}")
+            if is_programming_question:
+                safe_print(f" Debug: Programming parse found only {len(options)} options")
+            else:
+                safe_print(f" Debug: Only {len(options)} options found, adding default options")
+                while len(options) < 4:
+                    options.append(f"Option {chr(65 + len(options))}")
         elif len(options) > 4:
             safe_print(f" Debug: {len(options)} options found, keeping only first 4")
             options = options[:4]
@@ -2460,65 +2606,47 @@ def parse_openai_response(response_text):
                 library_used = library_used.strip('*').strip()
                 break
         
+        # Programming questions keep student code in question_text and skip diagram extraction.
+        if is_programming_question:
+            diagram_code = None
+            option_diagram_codes = {}
+        
         # Extract main diagram code (opening fence after PythonCode:, then matching close)
-        python_code_start = None
-        fence_open = None
-        python_code_end = None
-        for i, line in enumerate(lines):
-            if python_code_start is None and 'PythonCode:' in line:
-                python_code_start = i
-                continue
-            if python_code_start is not None and fence_open is None and line.strip().startswith('```'):
-                fence_open = i
-                continue
-            if fence_open is not None and i > fence_open and line.strip().startswith('```'):
-                python_code_end = i
-                break
-        
-        if fence_open is not None and python_code_end is not None:
-            diagram_code_lines = lines[fence_open + 1:python_code_end]
-            diagram_code = '\n'.join(diagram_code_lines)
-        elif python_code_start is not None and fence_open is None:
-            # PythonCode: followed by raw code without fences until next section
-            collected = []
-            for line in lines[python_code_start + 1:]:
-                if line.strip().startswith(('Question:', 'Library:', 'OptionACode:', 'OptionBCode:', 'OptionCCode:', 'OptionDCode:', 'Explanation:', 'Answer:')):
-                    break
-                collected.append(line)
-            diagram_code = '\n'.join(collected).strip() or None
-        
-        # Fallback: Look for any code block if no PythonCode section found
-        if not diagram_code:
-            safe_print(" Debug: No PythonCode section found, looking for any code block...")
-            code_block_start = None
-            code_block_end = None
+        if not is_programming_question:
+            python_code_start = None
+            fence_open = None
+            python_code_end = None
             for i, line in enumerate(lines):
-                if line.strip().startswith('```python'):
-                    code_block_start = i
-                    for j in range(i + 1, len(lines)):
-                        if lines[j].strip().startswith('```'):
-                            code_block_end = j
-                            break
+                if python_code_start is None and 'PythonCode:' in line:
+                    python_code_start = i
+                    continue
+                if python_code_start is not None and fence_open is None and line.strip().startswith('```'):
+                    fence_open = i
+                    continue
+                if fence_open is not None and i > fence_open and line.strip().startswith('```'):
+                    python_code_end = i
                     break
             
-            if code_block_start is not None and code_block_end is not None:
-                diagram_code_lines = lines[code_block_start + 1:code_block_end]
+            if fence_open is not None and python_code_end is not None:
+                diagram_code_lines = lines[fence_open + 1:python_code_end]
                 diagram_code = '\n'.join(diagram_code_lines)
-                safe_print(f" Debug: Found fallback code block: {diagram_code[:100]}...")
-        
-        # Additional fallback: Look for code after Library: line
-        if not diagram_code:
-            safe_print(" Debug: Looking for code after Library line...")
-            library_line_index = None
-            for i, line in enumerate(lines):
-                if line.strip().startswith('Library:'):
-                    library_line_index = i
-                    break
+            elif python_code_start is not None and fence_open is None:
+                # PythonCode: followed by raw code without fences until next section
+                collected = []
+                for line in lines[python_code_start + 1:]:
+                    if line.strip().startswith(('Question:', 'Library:', 'OptionACode:', 'OptionBCode:', 'OptionCCode:', 'OptionDCode:', 'Explanation:', 'Answer:')):
+                        break
+                    collected.append(line)
+                diagram_code = '\n'.join(collected).strip() or None
             
-            if library_line_index is not None:
-                # Look for code block after Library line
-                for i in range(library_line_index + 1, len(lines)):
-                    if lines[i].strip().startswith('```python'):
+            # Fallback: Look for any code block if no PythonCode section found.
+            # Do not steal OptionACode when option diagrams are present.
+            if not diagram_code and 'OptionACode:' not in response_text:
+                safe_print(" Debug: No PythonCode section found, looking for any code block...")
+                code_block_start = None
+                code_block_end = None
+                for i, line in enumerate(lines):
+                    if line.strip().startswith('```python'):
                         code_block_start = i
                         for j in range(i + 1, len(lines)):
                             if lines[j].strip().startswith('```'):
@@ -2526,92 +2654,153 @@ def parse_openai_response(response_text):
                                 break
                         break
                 
-                if 'code_block_start' in locals() and 'code_block_end' in locals():
+                if code_block_start is not None and code_block_end is not None:
                     diagram_code_lines = lines[code_block_start + 1:code_block_end]
                     diagram_code = '\n'.join(diagram_code_lines)
-                    safe_print(f" Debug: Found code after Library line: {diagram_code[:100]}...")
-        
-        # Extract option diagram codes - only if they are properly formatted and not mixed with main diagram
-        option_codes = ['OptionACode:', 'OptionBCode:', 'OptionCCode:', 'OptionDCode:']
-        option_labels = ['A', 'B', 'C', 'D']
-        alternative_codes = ['A.', 'B.', 'C.', 'D.']  # Alternative format that AI sometimes uses
-        
-        # Check if we're in a section that should have option diagrams (either format)
-        has_option_section = any(option_code in response_text for option_code in option_codes)
-        has_alternative_section = any(alt_code in response_text for alt_code in alternative_codes)
-        
-        if has_option_section or has_alternative_section:
-            safe_print(f" Debug: Found option diagram sections - Standard: {has_option_section}, Alternative: {has_alternative_section}")
+                    safe_print(f" Debug: Found fallback code block: {diagram_code[:100]}...")
             
-            for i, (option_code, option_label, alt_code) in enumerate(zip(option_codes, option_labels, alternative_codes)):
-                option_line_index = None
-                code_block_start = None
-                code_block_end = None
-                format_used = None
-                
-                # Try standard format first (OptionACode:)
-                for j, line in enumerate(lines):
-                    if option_code in line:
-                        option_line_index = j
-                        format_used = "standard"
+            # Additional fallback: Look for code after Library: line
+            if not diagram_code and 'OptionACode:' not in response_text:
+                safe_print(" Debug: Looking for code after Library line...")
+                library_line_index = None
+                for i, line in enumerate(lines):
+                    if line.strip().startswith('Library:'):
+                        library_line_index = i
                         break
                 
-                # If not found, try alternative format (A.)
-                if option_line_index is None:
-                    for j, line in enumerate(lines):
-                        if line.strip() == alt_code:  # Exact match for "A.", "B.", etc.
-                            option_line_index = j
-                            format_used = "alternative"
-                            safe_print(f" Debug: Found Option {option_label} using alternative format ({alt_code})")
-                            break
-                
-                if option_line_index is not None:
-                    # Find the ```python line after OptionXCode: or X.
-                    for j in range(option_line_index + 1, len(lines)):
-                        if lines[j].strip().startswith('```python'):
-                            code_block_start = j
+                if library_line_index is not None:
+                    # Look for code block after Library line
+                    for i in range(library_line_index + 1, len(lines)):
+                        if lines[i].strip().startswith('```python'):
+                            code_block_start = i
+                            for j in range(i + 1, len(lines)):
+                                if lines[j].strip().startswith('```'):
+                                    code_block_end = j
+                                    break
                             break
                     
-                    # Find the closing ``` line
-                    if code_block_start is not None:
-                        for j in range(code_block_start + 1, len(lines)):
-                            if lines[j].strip() == '```':
-                                code_block_end = j
+                    if 'code_block_start' in locals() and 'code_block_end' in locals():
+                        diagram_code_lines = lines[code_block_start + 1:code_block_end]
+                        diagram_code = '\n'.join(diagram_code_lines)
+                        safe_print(f" Debug: Found code after Library line: {diagram_code[:100]}...")
+            
+            # Extract option diagram codes - only if they are properly formatted and not mixed with main diagram
+            option_codes = ['OptionACode:', 'OptionBCode:', 'OptionCCode:', 'OptionDCode:']
+            option_labels = ['A', 'B', 'C', 'D']
+            alternative_codes = ['A.', 'B.', 'C.', 'D.']  # Alternative format that AI sometimes uses
+            
+            # Check if we're in a section that should have option diagrams (either format)
+            has_option_section = any(option_code in response_text for option_code in option_codes)
+            has_alternative_section = any(alt_code in response_text for alt_code in alternative_codes)
+            
+            if has_option_section or has_alternative_section:
+                safe_print(f" Debug: Found option diagram sections - Standard: {has_option_section}, Alternative: {has_alternative_section}")
+                
+                for i, (option_code, option_label, alt_code) in enumerate(zip(option_codes, option_labels, alternative_codes)):
+                    option_line_index = None
+                    code_block_start = None
+                    code_block_end = None
+                    format_used = None
+                    
+                    # Try standard format first (OptionACode:)
+                    for j, line in enumerate(lines):
+                        if option_code in line:
+                            option_line_index = j
+                            format_used = "standard"
+                            break
+                    
+                    # If not found, try alternative format (A.)
+                    if option_line_index is None:
+                        for j, line in enumerate(lines):
+                            if line.strip() == alt_code:  # Exact match for "A.", "B.", etc.
+                                option_line_index = j
+                                format_used = "alternative"
+                                safe_print(f" Debug: Found Option {option_label} using alternative format ({alt_code})")
                                 break
                     
-                    # Extract the code between the markers
-                    if code_block_start is not None and code_block_end is not None:
-                        option_code_lines = lines[code_block_start + 1:code_block_end]
-                        option_code_text = '\n'.join(option_code_lines)
+                    if option_line_index is not None:
+                        # Find the opening fence after OptionXCode: or X.
+                        for j in range(option_line_index + 1, len(lines)):
+                            stripped_line = lines[j].strip()
+                            if stripped_line.startswith('```'):
+                                code_block_start = j
+                                break
+                            if any(marker in lines[j] for marker in option_codes) or stripped_line in alternative_codes:
+                                break
                         
-                        safe_print(f" Debug: Option {option_label} code extracted ({len(option_code_text)} chars, {format_used} format): {option_code_text[:50]}...")
+                        # Find the closing ``` line
+                        if code_block_start is not None:
+                            for j in range(code_block_start + 1, len(lines)):
+                                if lines[j].strip() == '```':
+                                    code_block_end = j
+                                    break
                         
-                        # Validate that the code contains actual code
-                        if option_code_text and option_code_text.strip():
-                            # Check if it contains actual code (not just comments)
-                            if any(keyword in option_code_text for keyword in ['import ', 'def ', 'class ', '= ', 'dot.', 'plt.', 'd +=']):
-                                option_diagram_codes[option_label] = option_code_text
-                                safe_print(f" Debug: Option {option_label} code successfully parsed using {format_used} format")
+                        # Extract the code between the markers
+                        if code_block_start is not None and code_block_end is not None:
+                            option_code_lines = lines[code_block_start + 1:code_block_end]
+                            option_code_text = '\n'.join(option_code_lines)
+                            
+                            safe_print(f" Debug: Option {option_label} code extracted ({len(option_code_text)} chars, {format_used} format): {option_code_text[:50]}...")
+                            
+                            # Validate that the code contains actual code
+                            if option_code_text and option_code_text.strip():
+                                # Check if it contains actual code (not just comments)
+                                if any(keyword in option_code_text for keyword in ['import ', 'def ', 'class ', '= ', 'dot.', 'plt.', 'd +=', 'schemdraw']):
+                                    option_diagram_codes[option_label] = option_code_text
+                                    safe_print(f" Debug: Option {option_label} code successfully parsed using {format_used} format")
+                                else:
+                                    safe_print(f" Debug: Option {option_label} code appears to be placeholder text")
+                                    option_diagram_codes[option_label] = None
                             else:
-                                safe_print(f" Debug: Option {option_label} code appears to be placeholder text")
+                                safe_print(f" Debug: Option {option_label} code is empty or just comments")
                                 option_diagram_codes[option_label] = None
                         else:
-                            safe_print(f" Debug: Option {option_label} code is empty or just comments")
+                            safe_print(f" Debug: Could not find code block boundaries for Option {option_label}")
                             option_diagram_codes[option_label] = None
                     else:
-                        safe_print(f" Debug: Could not find code block boundaries for Option {option_label}")
+                        safe_print(f" Debug: Could not find {option_code} or {alt_code} line")
                         option_diagram_codes[option_label] = None
-                else:
-                    safe_print(f" Debug: Could not find {option_code} or {alt_code} line")
-                    option_diagram_codes[option_label] = None
-        else:
-            safe_print(" Debug: No option diagram section found (neither standard nor alternative format), skipping option diagram parsing")
+            else:
+                safe_print(" Debug: No option diagram section found (neither standard nor alternative format), skipping option diagram parsing")
+
+            if 'OptionACode:' in response_text and 'PythonCode:' not in response_text:
+                diagram_code = None
+                safe_print(" Debug: Option-only response has no PythonCode section, so question diagram code is cleared")
         
         # If no options were parsed, use default labels
         if not options:
-            safe_print(" Debug: No options parsed, using default option labels")
-            options = ['Option A', 'Option B', 'Option C', 'Option D']
+            if is_programming_question:
+                safe_print(" Debug: Programming parse found no options")
+            else:
+                safe_print(" Debug: No options parsed, using default option labels")
+                options = ['Option A', 'Option B', 'Option C', 'Option D']
         
+        if is_programming_question:
+            if not code_snippet or '```' not in question_text:
+                return {
+                    'error': 'Programming question is missing a code snippet',
+                    'question_text': question_text,
+                    'options': options,
+                    'correct_answer': correct_answer,
+                    'explanation': explanation,
+                    'diagram_code': None,
+                    'library_used': library_used if library_used else 'schemdraw',
+                    'option_diagram_codes': {},
+                    'code_snippet': code_snippet
+                }
+            if _programming_options_invalid(options):
+                return {
+                    'error': 'Programming question options are missing, duplicated, or placeholders',
+                    'question_text': question_text,
+                    'options': options,
+                    'correct_answer': correct_answer,
+                    'explanation': explanation,
+                    'diagram_code': None,
+                    'library_used': library_used if library_used else 'schemdraw',
+                    'option_diagram_codes': {},
+                    'code_snippet': code_snippet
+                }
+
         # If no correct answer found, return parsing error instead of defaulting
         if not correct_answer:
             safe_print(" Debug: No correct answer found in AI response")

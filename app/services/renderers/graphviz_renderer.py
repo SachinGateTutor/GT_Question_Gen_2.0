@@ -214,13 +214,18 @@ def apply_graphviz_fixes(code, output_path):
     # Remove BytesIO import if present (not needed for file saving)
     code = code.replace('from io import BytesIO', '')
     
-    # Fix buffer references - use proper filename only
+    # Fix buffer references in render calls only. Do not rewrite the word
+    # "buffer" inside node or edge labels.
     filename = os.path.splitext(os.path.basename(output_path))[0]
     code = re.sub(r'^[ \t]*buffer\s*=\s*(?:io\.)?BytesIO\(\)\s*\n?', '', code, flags=re.M)
-    code = re.sub(r'\bbuffer\b', f'"{filename}"', code)
+    code = re.sub(r'(\bdot\.render\(\s*)(?:buffer|[\'"]buffer[\'"])', rf'\1"{filename}"', code)
     
     # Fix hardcoded PNG filenames in dot.render() calls
     code = re.sub(r'dot\.render\([\'"][^\'"]*.png[\'"]', f'dot.render("{filename}"', code)
+
+    size_limit = "dot.attr(size='10,7.5', dpi='96')"
+    if size_limit not in code:
+        code = re.sub(r'\bdot\.render\(', size_limit + '\ndot.render(', code, count=1)
     
     # Add missing imports if needed
     if 'graphviz' in code and 'import graphviz' not in code:
