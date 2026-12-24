@@ -240,10 +240,10 @@ def determine_best_library(subject, topic, requires_diagram):
 For the subject '{subject}' and topic '{topic}', determine the best Python library to generate a relevant diagram.
 
 Available libraries and their strengths:
-1. **schemdraw** - Electronic circuits, logic gates, simple block diagrams, flowcharts, system architecture
-2. **matplotlib** - Mathematical plots, charts, graphs, 2D visualizations, scientific plots, algorithms visualization
+1. **schemdraw** - Electronic circuits, analog/op-amp/RLC/BJT/MOSFET/diode/rectifier schematics, logic gates
+2. **matplotlib** - Waveforms, Bode/Nyquist/root-locus plots, phasors, V-I/transfer curves, scientific plots
 3. **networkx** - Network graphs, social networks, relationship diagrams, data flow, system architecture, graph algorithms
-4. **graphviz** - Flowcharts, process diagrams, hierarchical structures, decision trees, system design, database schemas
+4. **graphviz** - Control-system block diagrams, signal-flow graphs, state machines, flowcharts, process diagrams, hierarchical structures, system architecture
 5. **plotly** - Interactive charts, 3D plots, statistical visualizations, data analysis, business intelligence
 6. **seaborn** - Statistical plots, data visualizations, machine learning results, correlation analysis, distribution plots
 7. **pillow** - Image manipulation, simple geometric shapes, pixel art, basic diagrams, educational illustrations
@@ -252,7 +252,7 @@ Available libraries and their strengths:
 Subject-specific considerations:
 - **Computer Science**: Use networkx for algorithms, graphviz for data structures, matplotlib for complexity analysis
 - **Mathematics**: Use matplotlib for mathematical plots, seaborn for statistical analysis, plotly for 3D visualizations
-- **Engineering**: Use schemdraw for circuits, graphviz for system design, matplotlib for engineering calculations
+- **Engineering**: Use schemdraw for circuits, graphviz for control/block diagrams, matplotlib for waveforms, Bode plots, and engineering calculations
 - **Business**: Use plotly for business intelligence, seaborn for data analysis, graphviz for process flows
 - **Education**: Use turtle for basic concepts, pillow for simple diagrams, matplotlib for educational plots
 
@@ -287,12 +287,38 @@ Reason: <brief reason why this library is best for this subject/topic>
                     # Strip markdown formatting from reason too
                     reason = reason.strip('*').strip()
         
+        library_name = refine_library_choice(subject, topic, library_name)
         safe_print(f" Selected library: {library_name} - {reason}")
         return library_name, reason
         
     except Exception as e:
         safe_print(f"Error determining library: {e}")
-        return "schemdraw", "Fallback to schemdraw"
+        return refine_library_choice(subject, topic, "schemdraw"), "Fallback to schemdraw"
+
+
+def refine_library_choice(subject, topic, library_name):
+    """Force circuit, plot, and block-diagram topics onto the matching renderer."""
+    text = f"{subject or ''} {topic or ''}".lower()
+    plot_keys = (
+        'waveform', 'bode', 'nyquist', 'root locus', 'root-locus', 'phasor',
+        'v-i', 'vi curve', 'transfer curve', 'b-h', 'bh curve', 'frequency response',
+    )
+    circuit_keys = (
+        'op-amp', 'opamp', 'op amp', 'rlc', 'thevenin', 'norton', 'wheatstone',
+        'bjt', 'mosfet', 'diode', 'rectifier', 'transformer', 'logic gate',
+        'inverting', 'non-inverting', 'noninverting', 'circuit', 'amplifier',
+    )
+    block_keys = (
+        'block diagram', 'control system', 'signal flow', 'signal-flow',
+        'state machine', 'feedback loop', 'one-line', 'architecture',
+    )
+    if any(key in text for key in plot_keys):
+        return 'matplotlib'
+    if any(key in text for key in circuit_keys):
+        return 'schemdraw'
+    if any(key in text for key in block_keys):
+        return 'graphviz'
+    return library_name or 'schemdraw'
 
 def generate_mcq_and_diagram(data):
     try:
@@ -701,19 +727,18 @@ def get_library_specific_prompt(library_name):
     prompts = {
         'schemdraw': """import schemdraw
 import schemdraw.elements as e
-import schemdraw.flow as flow
 import schemdraw.logic as logic
 from schemdraw import Drawing
 
-# Create a RICH, DIVERSE schemdraw diagram with multiple elements
-d = schemdraw.Drawing()
-# Add diverse elements with colors, labels, and annotations
-# Use different shapes, colors, and connections to create an illustrative diagram
-# IMPORTANT: Always apply colors AFTER labels to ensure proper rendering
-# Example: d += e.Resistor().label('R1').color('red')
-# Example: d += logic.And().label('AND').color('blue')
-# Example: d += flow.Start().label('START').color('green')
-# Example: d += e.Box().label('Process').fillcolor('lightblue').color('darkblue')
+# Textbook circuit. Keep labels short. No spec-note Rect/Box callouts.
+d = schemdraw.Drawing(unit=3.6, fontsize=12)
+# Inverting op-amp sketch:
+# d += e.SourceV().label('Vin')
+# d += e.Resistor().label('Rin')
+# op = e.Opamp(leads=True)
+# d += op
+# d += e.Resistor().at(op.out).to(op.in1).label('Rf')
+# d += e.Ground().at(op.in2)
 d.save(buffer)""",
         
         'matplotlib': """import matplotlib.pyplot as plt
@@ -863,18 +888,16 @@ screen.bye()"""
 def get_library_rules(library_name):
     """Get library-specific rules with enhanced diversity and visual appeal"""
     rules = {
-        'schemdraw': """1. Use diverse schemdraw elements for rich diagrams:
-   - Electronic: e.Resistor2(), e.Capacitor2(), e.Inductor2(), e.Diode(), e.SourceV(), e.SourceI()
+        'schemdraw': """1. Draw a real circuit with Schemdraw 0.19 elements, not decorative boxes:
+   - Passives/sources: e.Resistor(), e.Capacitor(), e.Inductor(), e.Diode(), e.Zener(), e.SourceV(), e.SourceSin(), e.Ground()
+   - Devices: e.Opamp(leads=True), e.BjtNpn(circle=True), e.BjtPnp(circle=True), e.NFet(), e.PFet(), e.Transformer()
    - Logic: logic.And(), logic.Or(), logic.Not(), logic.Nand(), logic.Nor(), logic.Xor()
-   - Flow: flow.Start(), flow.Process(), flow.Decision(), flow.End(), flow.Arrow()
-   - Shapes: e.Dot(), e.Line(), e.Box(), e.Circle(), e.Ellipse(), e.Rect()
-2. Use colors and styling: element.color('red'), element.style('dashed'), element.width(2)
-3. Add labels and annotations: element.label('text'), element.up().label('above'), element.down().label('below')
-4. Create complex layouts with multiple elements and connections
-5. Use different shapes for different concepts (rectangles for processes, circles for data, diamonds for decisions)
-6. Always end with: d.save(buffer)
-7. Make diagrams illustrative and educational, not just basic shapes
-8. IMPORTANT: Apply colors AFTER labels to ensure proper rendering: element.label('text').color('red')""",
+2. Op-amp anchors: in1 is '-' (top), in2 is '+' (bottom), out is right. Negative feedback Rf MUST connect op.out to in1.
+3. Other anchors: BJT base/collector/emitter; FET gate/drain/source; Diode start=anode end=cathode; SourceV start='-' end='+'.
+4. Use orthogonal wires only: e.Wire('-|'), e.Wire('|-'). Put elm.Ground() on grounded returns.
+5. Keep labels short (R1, Rf, Vin). Alternate loc='top'/'bottom' on series parts. Do not add empty Rect/Box spec callouts.
+6. Use a high-contrast palette: primary #111827 plus at most 2-3 semantic accents.
+7. Always end with: d.save(buffer)""",
         
         'matplotlib': """1. Create rich, colorful visualizations:
    - Use plt.style.use('seaborn-v0_8') for better styling
@@ -1286,14 +1309,43 @@ def get_topic_specific_diagram_guidance(topic: str, subject: str) -> str:
 - For traversal questions, show the discovery order (e.g., "visited: 1" inside the node)
 - For MST questions, distinguish tree edges (bold/coloured) from non-tree edges (grey/dashed)"""
 
-    # Digital Logic / Circuits
-    if any(k in t or k in s for k in ['logic', 'gate', 'circuit', 'boolean', 'flip-flop', 'register', 'mux', 'encoder', 'decoder', 'adder', 'electrical', 'electronics']):
-        return """TOPIC-SPECIFIC DIAGRAM RULES (Digital Logic / Circuits):
-- Show the actual gate type or component clearly labelled (AND, OR, NOT, XOR, MUX, etc.)
-- Input/output lines must carry their signal values (0 or 1) or variable names (A, B, Y)
-- For truth-table-related questions, include the input combination being evaluated
-- Edges (wires) should be labelled with signal names or values, not with style names
-- Use shapes that correspond to the component: hexagon for gates, box for registers"""
+    # Digital Logic
+    if any(k in t for k in ['logic', 'gate', 'boolean', 'flip-flop', 'register', 'mux', 'encoder', 'decoder', 'adder']):
+        return """TOPIC-SPECIFIC DIAGRAM RULES (Digital Logic):
+- Use real schemdraw.logic gates: logic.And(), logic.Or(), logic.Not(), logic.Nand(), logic.Nor(), logic.Xor()
+- Never draw gates as elm.Rect or hexagon boxes labelled GATE
+- Label inputs A, B and output Y; for truth-table questions show the evaluated input combination
+- Wire with orthogonal connections to gate anchors, not diagonal lines"""
+
+    # Electrical plots must not inherit analog schematic wiring rules
+    if any(k in t for k in ['waveform', 'bode', 'nyquist', 'root locus', 'phasor', 'v-i', 'transfer curve', 'frequency response']):
+        return """TOPIC-SPECIFIC DIAGRAM RULES (Electrical Plots):
+- Use matplotlib with labelled axes, units, and a readable legend
+- Plot the requested waveform or response curve; do not substitute a circuit schematic unless the question asks for both
+- Keep the figure background white and use dark traces"""
+
+    # Control / block diagrams
+    if any(k in t for k in ['block diagram', 'control system', 'signal flow', 'signal-flow', 'state machine', 'architecture']):
+        return """TOPIC-SPECIFIC DIAGRAM RULES (Control / Block Diagrams):
+- Use Graphviz nodes and edges with the actual block names and signal labels
+- Do not draw hollow Rect/Box stand-ins in schemdraw
+- Label every edge with the transferred signal or gain"""
+
+    # Analog / Power / Semiconductor Circuits
+    if any(k in t or k in s for k in [
+        'circuit', 'op-amp', 'opamp', 'op amp', 'amplifier', 'rlc', 'thevenin', 'norton',
+        'bjt', 'mosfet', 'diode', 'rectifier', 'transformer', 'electrical', 'electronics',
+        'inverting', 'wheatstone', 'filter'
+    ]):
+        return """TOPIC-SPECIFIC DIAGRAM RULES (Analog / Power / Semiconductor Circuits):
+- Use real Schemdraw devices, not Rect/Box stand-ins
+- elm.Opamp(leads=True): in1='-' top, in2='+' bottom, out=right; .flip() puts '+' on top
+- Negative feedback Rf MUST connect op.out to '-' (in1) for inverting and non-inverting amplifiers
+- Comparator and Schmitt-trigger topics may use positive feedback; do not force the linear-amplifier rule there
+- BJT: base/collector/emitter; FET: gate/drain/source; Diode start=anode end=cathode
+- Orthogonal wiring only; include Ground on grounded returns; no dangling leads
+- Short component labels only; ban empty Rect/Box spec-note callouts such as supply or 'required output' notes
+- Drawing(unit=3.6, fontsize=12); primary stroke #111827"""
 
     # Stacks, Queues, Linked Lists
     if any(k in t for k in ['stack', 'queue', 'linked list', 'deque', 'circular']):
@@ -1632,8 +1684,14 @@ CRITICAL CODE STRUCTURE FOR MATPLOTLIB:
 """,
         'schemdraw': """
 CRITICAL CODE STRUCTURE FOR SCHEMDRAW:
-- Use exactly: d = schemdraw.Drawing()
-- Add diverse elements with colors and labels
+- Use exactly: d = schemdraw.Drawing(unit=3.6, fontsize=12)
+- Keep node variables: op = e.Opamp(leads=True); d += op
+- Use anchors: op.in1, op.in2, op.out, part.start, part.end
+- Templates:
+  Inverting: Rin into op.in1, Rf from op.out to op.in1, op.in2 to Ground
+  Non-inverting: Vin to op.in2, Rf from op.out to op.in1, Rg from op.in1 to Ground
+  Logic: logic.And()/Or()/Not() with labelled A, B, Y
+- Ban empty e.Rect()/e.Box() spec callouts
 - Use: d.save(buffer)
 """,
         'plotly': """
@@ -1674,7 +1732,10 @@ CRITICAL: Each option (A, B, C, D) MUST have its own unique diagram using the {l
 DO NOT create a single main diagram - create FOUR separate diagrams, one for each option.
 Library: {library_name}"""
     else:
-        diagram_instruction = f"The question MUST include a relevant RICH, ILLUSTRATIVE diagram using the {library_name} library."
+        if library_name == 'schemdraw':
+            diagram_instruction = "The question MUST include a relevant textbook circuit schematic using the schemdraw library."
+        else:
+            diagram_instruction = f"The question MUST include a relevant RICH, ILLUSTRATIVE diagram using the {library_name} library."
     
     prompt = f"""
 Generate a {question_type} question for the topic '{topic}' in the subject '{subject}' ({stream} stream).
@@ -1779,7 +1840,7 @@ Explanation: <detailed, step-by-step explanation with specific technical details
 Library: {library_name}
 PythonCode:
 ```python
-# Generate RICH, ILLUSTRATIVE diagram using {library_name} with multiple elements, colors, and annotations
+{'# Generate a textbook circuit schematic using schemdraw with short labels and real device anchors' if library_name == 'schemdraw' else f'# Generate RICH, ILLUSTRATIVE diagram using {library_name} with multiple elements, colors, and annotations'}
 {get_library_specific_prompt(library_name)}
 ```
 
@@ -3578,16 +3639,58 @@ def get_library_working_templates(library_name):
     templates = {
         'schemdraw': '''import schemdraw
 import schemdraw.elements as e
+import schemdraw.logic as logic
 from schemdraw import Drawing
 
-d = schemdraw.Drawing()
-# Create a simple circuit diagram
-d += e.DFlipFlop(label='DFF')
-d += e.Dot()
-d += e.Line()
-d += e.Dot()
-d += e.Ground()
-d.save('output.png')''',
+# Inverting op-amp
+d = schemdraw.Drawing(unit=3.6, fontsize=12)
+d += e.SourceV().label('Vin')
+d += e.Resistor().label('Rin')
+op = e.Opamp(leads=True)
+d += op
+d += e.Resistor().at(op.out).to(op.in1).label('Rf')
+d += e.Ground().at(op.in2)
+d.save(buffer)
+
+# Non-inverting op-amp
+# d = schemdraw.Drawing(unit=3.6, fontsize=12)
+# d += e.SourceV().label('Vin')
+# op = e.Opamp(leads=True)
+# d += op
+# d += e.Line().at(op.in2).tox(d.here)
+# d += e.Resistor().at(op.out).to(op.in1).label('Rf')
+# d += e.Resistor().at(op.in1).down().label('Rg')
+# d += e.Ground()
+# d.save(buffer)
+
+# RLC / Thevenin
+# d = schemdraw.Drawing(unit=3.6, fontsize=12)
+# d += e.SourceV().label('Vth')
+# d += e.Resistor().label('Rth')
+# d += e.Inductor().label('L')
+# d += e.Capacitor().down().label('C')
+# d += e.Line().left()
+# d += e.Ground()
+# d.save(buffer)
+
+# BJT / diode
+# d = schemdraw.Drawing(unit=3.6, fontsize=12)
+# d += e.SourceV().label('Vcc')
+# d += e.Resistor().label('Rc')
+# q = e.BjtNpn(circle=True)
+# d += q
+# d += e.Resistor().at(q.base).left().label('Rb')
+# d += e.Ground().at(q.emitter)
+# d.save(buffer)
+
+# Logic gates
+# d = schemdraw.Drawing(unit=3.6, fontsize=12)
+# g = logic.And()
+# d += g
+# d += e.Line().at(g.in1).left().label('A', loc='left')
+# d += e.Line().at(g.in2).left().label('B', loc='left')
+# d += e.Line().at(g.out).right().label('Y', loc='right')
+# d.save(buffer)''',
         
         'matplotlib': '''import matplotlib.pyplot as plt
 import numpy as np
@@ -3711,13 +3814,15 @@ You are a schemdraw expert specializing in electronic circuit diagrams. Fix this
 
 **Common Schemdraw Fixes:**
 - Replace e.dff() with e.DFlipFlop()
-- Replace e.Box() with e.Rect()
 - Replace e.OPAMP() with e.Opamp()
-- Replace d.add() with d +=
+- Keep node variables: op = e.Opamp(leads=True); d += op
 - Replace schem.Drawing() with schemdraw.Drawing()
 - Remove invalid parameters: clk=, D=, Q=, reseta=, resetb=
 - Fix import statements: use 'import schemdraw' not 'import SchemDraw'
-- Use proper element names: DFlipFlop, Rect, Dot, Line, Arrow, Opamp
+- Use proper element names: DFlipFlop, Dot, Line, Ground, Opamp, logic.And
+- Keep anchors such as .start, .end, .in1, .in2, .out
+- Negative feedback Rf must connect op.out to op.in1
+- Do not add empty Rect/Box spec callouts
 - Fix label syntax: use .label('text', loc='top') not .labelloc()
 - Provide label text as first argument: .label('text') not .label()
 - Fix malformed parentheses in element calls
@@ -3731,9 +3836,9 @@ You are a schemdraw expert specializing in electronic circuit diagrams. Fix this
 **Your Task:**
 1. Fix the specific error: {error_message}
 2. Apply schemdraw-specific corrections
-3. Ensure code uses 'output.png' as filename
+3. Save the drawing with d.save(buffer, transparent=False, dpi=220)
 4. Make the code robust and error-free
-5. Use simple, proven element combinations
+5. Keep real circuit anchors and components; do not simplify resistors or gates to lines/boxes
 
 **Output Format:**
 Provide ONLY the corrected Python code without any explanations or markdown.
@@ -3857,24 +3962,22 @@ def apply_library_specific_fixes(code, library_name):
         fixes = [
             # Basic element name fixes
             (r'e\.dff\(', 'e.DFlipFlop('),
-            (r'e\.Box\(', 'e.Rect('),
             (r'e\.OPAMP\(', 'e.Opamp('),
             (r'e\.ARROW\(', 'e.Arrow('),
             (r'e\.DOT\(', 'e.Dot('),
             (r'e\.LINE\(', 'e.Line('),
             
             # Method call fixes
-            (r'd\.add\(', 'd +='),
             (r'schem\.Drawing', 'schemdraw.Drawing'),
             (r'import SchemDraw', 'import schemdraw'),
             (r'import SchemDraw as schem', 'import schemdraw'),
             
             # Parameter fixes
-            (r'clk=', ''),
-            (r'D=', ''),
-            (r'Q=', ''),
-            (r'reseta=', ''),
-            (r'resetb=', ''),
+            (r'(?<![\w])clk=', ''),
+            (r'(?<![\w])D=', ''),
+            (r'(?<![\w])Q=', ''),
+            (r'(?<![\w])reseta=', ''),
+            (r'(?<![\w])resetb=', ''),
             
             # Label method fixes
             (r'\.labelloc\(', '.label(loc='),
@@ -3904,10 +4007,6 @@ def apply_library_specific_fixes(code, library_name):
             (r'\.label\(([^)]+), loc=([^)]+)\)', r'.label(\1, loc=\2)'),
             (r'\.label\(([^)]+), color=([^)]+)\)', r'.label(\1, color=\2)'),
             
-            # Remove invalid parameters
-            (r', loc=([^)]+)', ''),
-            (r', color=([^)]+)', ''),
-            
             # Fix basic syntax errors
             (r'\.label\(\)', '.label("")'),
             (r'\.label\(([^)]*)\)\.label\(', r'.label(\1, '),
@@ -3925,10 +4024,7 @@ def apply_library_specific_fixes(code, library_name):
             (r'seaborn-dark', 'seaborn-v0_8-dark'),
             (r'seaborn-white', 'seaborn-v0_8-white'),
             (r'seaborn-ticks', 'seaborn-v0_8-ticks'),
-            (r'locolor=', ''),
-            (r'color=', ''),
-            (r'facecolor=', ''),
-            (r'edgecolor=', ''),
+            (r'locolor=', 'loc='),
         ]
         
         for pattern, replacement in fixes:
