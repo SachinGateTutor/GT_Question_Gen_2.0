@@ -67,6 +67,25 @@ def detect_diagram_type(code):
     # Default fallback
     return 'schemdraw'
 
+MAX_DIAGRAM_WIDTH = 960
+MAX_DIAGRAM_HEIGHT = 720
+
+
+def _cap_diagram_png(filepath):
+    """Scale an oversized PNG down to the question-card box, keeping aspect ratio."""
+    if not filepath or not os.path.exists(filepath):
+        return
+    with Image.open(filepath) as img:
+        width, height = img.size
+        if width <= MAX_DIAGRAM_WIDTH and height <= MAX_DIAGRAM_HEIGHT:
+            return
+        scale = min(MAX_DIAGRAM_WIDTH / float(width), MAX_DIAGRAM_HEIGHT / float(height))
+        new_size = (max(1, int(width * scale)), max(1, int(height * scale)))
+        resized = img.resize(new_size, Image.Resampling.LANCZOS).copy()
+    resized.save(filepath, format='PNG')
+    print(f" Diagram scaled from {width}x{height} to {new_size[0]}x{new_size[1]}")
+
+
 def render_diagram(code, library_name=None, output_folder=None):
     """Render diagram using the specified library with automatic detection"""
     
@@ -92,19 +111,19 @@ def render_diagram(code, library_name=None, output_folder=None):
     try:
         # Use the modular renderer approach
         if library_name == 'schemdraw':
-            return schemdraw_renderer.render(code, filepath)
+            rendered = schemdraw_renderer.render(code, filepath)
         elif library_name == 'matplotlib':
-            return matplotlib_renderer.render(code, filepath)
+            rendered = matplotlib_renderer.render(code, filepath)
         elif library_name == 'networkx':
-            return networkx_renderer.render(code, filepath)
+            rendered = networkx_renderer.render(code, filepath)
         elif library_name == 'graphviz':
-            return graphviz_renderer.render(code, filepath)
+            rendered = graphviz_renderer.render(code, filepath)
         elif library_name == 'plotly':
-            return plotly_renderer.render(code, filepath)
+            rendered = plotly_renderer.render(code, filepath)
         elif library_name == 'seaborn':
-            return seaborn_renderer.render(code, filepath)
+            rendered = seaborn_renderer.render(code, filepath)
         elif library_name == 'pillow':
-            return pillow_renderer.render(code, filepath)
+            rendered = pillow_renderer.render(code, filepath)
         elif library_name == 'turtle':
             tr = _get_turtle_renderer()
             if tr is None:
@@ -112,10 +131,14 @@ def render_diagram(code, library_name=None, output_folder=None):
                     " Turtle renderer unavailable (tkinter/turtle missing); not falling back to schemdraw for turtle code"
                 )
                 return None
-            return tr.render(code, filepath)
+            rendered = tr.render(code, filepath)
         else:
             print(f" Unknown library: {library_name}, falling back to schemdraw")
-            return schemdraw_renderer.render(code, filepath)
+            rendered = schemdraw_renderer.render(code, filepath)
+
+        if rendered:
+            _cap_diagram_png(filepath)
+        return rendered
             
     except Exception as e:
         print(f' Diagram generation error for {library_name}: {e}')
