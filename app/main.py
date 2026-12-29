@@ -2709,7 +2709,7 @@ def generate_single_question_endpoint():
                 "error_message": "Numeric fields must be integers (subject_id, topic_id, section_id, question_type_id, bloom_level_id, difficulty_level_id, marks, course_id)",
                 "data": None
             }), 400
-        generation_prompt = data.get('generation_prompt', '')
+        generation_prompt = data.get('generation_prompt') or data.get('custom_prompt') or ''
         is_aptitude, group_id = get_request_flag_and_group(data)
         # Fix: Use the correct field name from frontend / .NET
         include_diagram = bool(data.get('requires_diagram', False) or data.get('include_diagram', False))
