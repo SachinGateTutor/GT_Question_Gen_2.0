@@ -32,7 +32,7 @@ os.environ.setdefault("MPLBACKEND", "Agg")
 
 from safe_io import safe_print
 
-from services.openai_service import generate_mcq_and_diagram, ai_analyze_topic, generate_replacement_question
+from services.openai_service import generate_mcq_and_diagram, ai_analyze_topic, generate_replacement_question, clean_focus_areas
 from services.diagram_service_new import render_diagram
 from services.bloom_detector import detect_bloom_level, update_question_bloom_level
 
@@ -404,6 +404,25 @@ def _payload_flag(data: dict, *keys) -> bool:
         else:
             value = value or bool(raw)
     return value if found else False
+
+
+MAX_CUSTOM_PROMPT_LENGTH = 2000
+
+
+def parse_custom_prompt(data: dict):
+    """Return (prompt, None) or (None, (response, status)) for the optional custom_prompt field."""
+    raw = data.get('custom_prompt')
+    if raw is None:
+        return '', None
+    if not isinstance(raw, str):
+        return None, (jsonify({'success': False, 'error': 'custom_prompt must be text'}), 400)
+    prompt = raw.strip()
+    if len(prompt) > MAX_CUSTOM_PROMPT_LENGTH:
+        return None, (jsonify({
+            'success': False,
+            'error': f'custom_prompt must be at most {MAX_CUSTOM_PROMPT_LENGTH} characters'
+        }), 400)
+    return prompt, None
 
 
 def get_request_flag_and_group(data: dict) -> Tuple[bool, Optional[int]]:
@@ -1768,6 +1787,9 @@ def analyze_topic():
               type: integer
             question_type:
               type: string
+            custom_prompt:
+              type: string
+              description: Optional user instructions (max 2000 characters)
     responses:
       200:
         description: Analysis completed successfully
@@ -1815,6 +1837,9 @@ def analyze_topic():
                 'success': False,
                 'error': 'course_id, subject_id, and topic_id must be integers when provided'
             }), 400
+        custom_prompt, err = parse_custom_prompt(data)
+        if err:
+            return err
         
         # Fetch real names from .NET backend
         from services.net_backend_service import net_backend_service
@@ -1925,7 +1950,7 @@ def analyze_topic():
         }
         
         # Call AI analysis service
-        analysis_result = ai_analyze_topic(topic_info, question_type)
+        analysis_result = ai_analyze_topic(topic_info, question_type, custom_prompt=custom_prompt)
         
         return jsonify({
             'success': True,
@@ -1961,6 +1986,9 @@ def generate_random_questions():
         schema:
           type: object
           properties:
+            custom_prompt:
+              type: string
+              description: Optional user instructions applied to every question (max 2000 characters)
             question_plan:
               type: object
               properties:
@@ -2024,6 +2052,13 @@ def generate_random_questions():
                 'success': False,
                 'error': 'question_plan counts must be integers'
             }), 400
+        custom_prompt, err = parse_custom_prompt(data)
+        if err:
+            return err
+        if custom_prompt:
+            data['custom_prompt'] = custom_prompt
+        else:
+            data.pop('custom_prompt', None)
         
         auth_header = request.headers.get('Authorization', '')
         token = auth_header[7:] if auth_header.startswith('Bearer ') else (auth_header or None)
@@ -2200,6 +2235,8 @@ def generate_questions_background(generation_id, request_data, question_plan):
         for q_type, count in question_types:
             generation_queue.extend([q_type] * int(count or 0))
         level_plan = build_question_level_plan(len(generation_queue))
+        custom_prompt = request_data.get('custom_prompt') or ''
+        focus_areas = clean_focus_areas(question_plan.get('focus_areas')) if custom_prompt else []
         
         for i, q_type in enumerate(generation_queue):
             if session['status'] == 'stopped':
@@ -2207,8 +2244,16 @@ def generate_questions_background(generation_id, request_data, question_plan):
 
             difficulty_level_id, bloom_level_id = level_plan[i] if i < len(level_plan) else (2, 3)
 
+            question_request = request_data
+            if focus_areas:
+                # Rotate focus areas so a narrow custom prompt does not repeat the same question.
+                question_request = dict(request_data)
+                question_request['custom_prompt'] = (
+                    f"{custom_prompt}\nFocus for this question: {focus_areas[i % len(focus_areas)]}"
+                )
+
             question_data = generate_single_question(
-                request_data,
+                question_request,
                 q_type,
                 auth_token=auth_token,
                 difficulty_level_id=difficulty_level_id,

@@ -73,7 +73,50 @@ class AIExplanationService:
         difficulty = question_data.get('difficulty_level', 'Medium')
         question_type = question_data.get('question_type', 'MCQ')
         bloom_level = question_data.get('bloom_level', 'Understand')
-        
+        is_nat = str(question_type or '').strip().upper() == 'NAT'
+
+        details = f"""        **Question Details:**
+        - Subject: {subject}
+        - Topic: {topic}
+        - Question Type: {question_type}
+        - Difficulty Level: {difficulty}
+        - Bloom Level: {bloom_level}
+
+        **Question:**
+        {question_text}
+"""
+
+        if is_nat:
+            prompt = f"""
+        You are PragyaAI, an expert tutor. Please provide a comprehensive explanation for this numerical answer question:
+
+{details}
+        **Correct Numerical Answer:** {correct_answer}
+
+        This is a NAT question. It has no options. Solve it from the given data and the stored numerical answer.
+
+        Return only a JSON object in the following format, with no markdown fences:
+        {{
+            "step_by_step_solution": "Detailed step-by-step solution process that reaches the numerical answer",
+            "why_correct": "Why the stored numerical answer is correct",
+            "why_incorrect": "Common calculation mistakes, such as missed values, a wrong count, or arithmetic errors",
+            "key_concepts": "Important concepts to remember",
+            "learning_tips": "Study tips and strategies",
+            "similar_problems": "How to approach similar problems",
+            "difficulty_analysis": "What makes this question {difficulty} level"
+        }}
+
+        Make your explanation:
+        1. Clear and easy to understand
+        2. Include practical examples if relevant
+        3. Focus on the learning objectives
+        4. Provide actionable study tips
+        5. Explain the reasoning process
+        6. State the numerical answer confidently
+        7. Do not mention options, missing choices, or uncertainty caused by the absence of options
+        """
+            return prompt
+
         # Build options text
         options_text = ""
         if options:
